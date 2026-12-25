@@ -1,4 +1,5 @@
 from collections import namedtuple
+from functools import lru_cache
 from typing import List
 
 from signwriting.formats.fsw_to_sign import fsw_to_sign
@@ -12,8 +13,12 @@ def all_axis(_sign, axis):
     return [s["position"][axis_index] for s in _sign["symbols"]]
 
 
+# The same few signs are joined over and over, and joining does not change them
+parse_sign = lru_cache(maxsize=4096)(fsw_to_sign)
+
+
 def init_join(*fsws: str):
-    signs = [fsw_to_sign(fsw) for fsw in fsws if fsw is not None]
+    signs = [parse_sign(fsw) for fsw in fsws if fsw is not None]
     return [sign for sign in signs if len(sign["symbols"]) > 0]
 
 

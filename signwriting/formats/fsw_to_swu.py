@@ -1,6 +1,8 @@
 import re
+from functools import lru_cache
 
 
+@lru_cache(maxsize=4096)
 def key2swu(key: str) -> str:
     return chr(key2id(key) + 0x40000)
 
@@ -32,17 +34,14 @@ def position2swu(position: tuple) -> str:
     return num2swu(position[0]) + num2swu(position[1])
 
 
+def token2swu(token: re.Match) -> str:
+    fsw = token.group()
+    if fsw[0] == "S":
+        return key2swu(fsw)
+    if "x" in fsw:
+        return position2swu(tuple(map(int, fsw.split("x"))))
+    return mark2swu(fsw)
+
+
 def fsw2swu(text: str) -> str:
-    text = text.replace("A", "𝠀").replace("B", "𝠁").replace("L", "𝠂").replace("M", "𝠃").replace("R", "𝠄")
-
-    # Convert positions
-    positions = re.findall(r'\d{3}x\d{3}', text)
-    for position in positions:
-        text = text.replace(position, position2swu(tuple(map(int, position.split("x")))))
-
-    # Convert symbols
-    symbols = re.findall(r'S.{5}', text)
-    for symbol in symbols:
-        text = text.replace(symbol, key2swu(symbol))
-
-    return text
+    return re.sub(r'S.{5}|\d{3}x\d{3}|[ABLMR]', token2swu, text)
