@@ -4,7 +4,7 @@ import random
 import re
 import unicodedata
 from pathlib import Path
-from typing import Dict, List, Union
+from typing import Dict, List, Tuple, Union
 
 from signwriting.utils.join_signs import join_signs_vertical, join_signs_horizontal
 
@@ -27,6 +27,19 @@ def get_chars(language: str) -> Dict[str, CharVariants]:
         return {char.lower(): variants for char, variants in json.load(f).items()}
 
 
+# Group the letters of an alphabet by their first character, in the order in which they are tried.
+def index_chars(chars: Dict[str, CharVariants]) -> Dict[str, List[Tuple[str, CharVariants]]]:
+    index = {}
+    for char, options in chars.items():
+        index.setdefault(char[0], []).append((char, options))
+    return index
+
+
+@functools.lru_cache(maxsize=128)
+def get_char_index(language: str) -> Dict[str, List[Tuple[str, CharVariants]]]:
+    return index_chars(get_chars(language))
+
+
 def variant_signs(char_variants: CharVariants, variants: List[str] = None) -> List[str]:
     if isinstance(char_variants, dict):
         for variation in variants or []:
@@ -42,7 +55,9 @@ def spell(word: str, language=None, chars=None, vertical=True, variants=None, se
     if chars is None:
         if language is None:
             raise ValueError("Either language or chars must be provided")
-        chars = get_chars(language)
+        chars_by_first = get_char_index(language)
+    else:
+        chars_by_first = index_chars(chars)
 
     if rng is None:
         rng = random.Random(seed) if seed is not None else random
@@ -50,16 +65,14 @@ def spell(word: str, language=None, chars=None, vertical=True, variants=None, se
     sl = []
     caret = 0
     while caret < len(word):
-        found = False
-        for c, options in chars.items():
+        for c, options in chars_by_first.get(word[caret].lower()[0], []):
             if word[caret:caret + len(c)].lower() == c:
                 signs = variant_signs(options, variants)
                 # Only draw from the rng when there is an actual choice to make.
                 sl.append(signs[0] if len(signs) == 1 else rng.choice(signs))
                 caret += len(c)
-                found = True
                 break
-        if not found:
+        else:
             # Prefer the alphabet's exact character; strip accents only if it is unsupported.
             decomposed = unicodedata.normalize("NFD", word[caret])
             base = "".join(char for char in decomposed if not unicodedata.combining(char))
