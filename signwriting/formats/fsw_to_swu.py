@@ -36,10 +36,12 @@ def position2swu(position: tuple) -> str:
 
 def token2swu(token: re.Match) -> str:
     fsw = token.group()
-    if token.group(1) is not None:
-        return position2swu((int(token.group(1)), int(token.group(2))))
-    return key2swu(fsw) if fsw[0] == "S" else mark2swu(fsw)
+    if fsw[0] == "S":
+        return key2swu(fsw)
+    if "x" in fsw:
+        return position2swu(tuple(map(int, fsw.split("x"))))
+    return mark2swu(fsw)
 
 
 def fsw2swu(text: str) -> str:
-    return re.sub(r'S.{5}|[ABLMR]|(\d{3})x(\d{3})', token2swu, text)
+    return re.sub(r'S.{5}|\d{3}x\d{3}|[ABLMR]', token2swu, text)

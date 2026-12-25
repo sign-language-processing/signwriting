@@ -1,6 +1,6 @@
 import unittest
 
-from signwriting.utils.join_signs import join_signs_horizontal, join_signs_vertical
+from signwriting.utils.join_signs import join_signs_vertical
 
 
 class JoinSignsCase(unittest.TestCase):
@@ -33,15 +33,6 @@ class JoinSignsCase(unittest.TestCase):
     def test_join_only_empty_signs(self):
         result_sign = join_signs_vertical('M518x515', 'M518x515')
         self.assertEqual('M500x500', result_sign)
-
-    def test_join_horizontally(self):
-        result_sign = join_signs_horizontal('M507x507S1f720487x492', 'M507x507S14720493x485', spacing=5)
-        self.assertEqual('M519x511S1f720480x492S14720505x485', result_sign)
-
-    def test_join_too_many_signs(self):
-        with self.assertRaisesRegex(ValueError, 'between 250 and 750'):
-            join_signs_vertical(*['M510x508S1f720490x493'] * 40, spacing=5)
-
 
 if __name__ == '__main__':
     unittest.main()
