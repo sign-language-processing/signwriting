@@ -20,7 +20,7 @@ calculation ``signwriting_to_image`` performs when ``trust_box`` is off).
 import re
 from typing import Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from signwriting.formats.fsw_to_swu import key2id, symbol_fill, symbol_line
 from signwriting.types import SignSymbol
@@ -62,33 +62,32 @@ _FaceDecomp = Optional[Tuple[str, int, int]]
 _FACE_DECOMP_CACHE: Dict[str, _FaceDecomp] = {}
 # Inverse lookup: bare_symbol -> (head_symbol, dx, dy), populated lazily for exact-placement promotion.
 _BARE_TO_HEAD_CACHE: Dict[str, Optional[Tuple[str, int, int]]] = {}
-_HEAD_MASK_DILATED: Optional[Tuple[int, ...]] = None
+_HEAD_GRAY: Optional[Tuple[int, int, bytes, bytes]] = None
 
 _FACE_FEATURE_MIN, _FACE_FEATURE_MAX = 0x30a, 0x36c
 _HEAD_MIN_DIM = 34
 _HEAD_MAX_DIM = 40
 _PROMOTE_TOLERANCE_PX = 1
+_MAX_DECOMP_MAE = 12.0
 
 
-def _get_dilated_head_mask() -> Tuple[int, ...]:
-    """1-bit row masks of S2ff00 dilated by 1 px in all directions (64 rows)
-    to cleanly subtract 36x36 / 36x35 facial-circle outlines from face glyphs."""
-    global _HEAD_MASK_DILATED  # pylint: disable=global-statement
-    if _HEAD_MASK_DILATED is not None:
-        return _HEAD_MASK_DILATED
-    _, h0, _, _, _, b0, _, _, _ = _get_symbol_info("S2ff00")
-    dil = [0] * 64
-    for y in range(h0):
-        row = b0[y]
-        if not row:
-            continue
-        expanded = row | (row << 1) | (row >> 1)
-        for oy in (-1, 0, 1):
-            ny = y + oy
-            if 0 <= ny < 64:
-                dil[ny] |= expanded
-    _HEAD_MASK_DILATED = tuple(dil)
-    return _HEAD_MASK_DILATED
+def _render_line_gray(symbol: str) -> Tuple[int, int, Image.Image]:
+    """Render a symbol's antialiased line glyph in grayscale ``L`` mode."""
+    width, height = get_symbol_size(symbol)
+    img = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(img).text((0, 0), symbol_line(key2id(symbol)), fill=255, font=get_font("SuttonSignWritingLine"))
+    return width, height, img
+
+
+def _get_head_gray() -> Tuple[int, int, bytes, bytes]:
+    """Cached ``(w, h, raw_bytes, dilated_bytes)`` of ``S2ff00`` in grayscale ``L`` mode."""
+    global _HEAD_GRAY  # pylint: disable=global-statement
+    if _HEAD_GRAY is not None:
+        return _HEAD_GRAY
+    w, h, img = _render_line_gray("S2ff00")
+    dil = img.filter(ImageFilter.MaxFilter(3))
+    _HEAD_GRAY = (w, h, img.tobytes(), dil.tobytes())
+    return _HEAD_GRAY
 
 
 def _is_full_head_symbol(symbol: str) -> bool:
@@ -114,54 +113,91 @@ def _bare_fill_for_head(base_hex: str, fill: int, rot: str) -> Optional[int]:
 
 
 # pylint: disable=too-many-arguments,too-many-locals
-def _find_bare_offset(
-    black_rows: Tuple[int, ...], w: int, h: int, bare_rows: Tuple[int, ...], bw: int, bh: int
-) -> Optional[Tuple[int, int]]:
-    """Find the best-matching ``(dx, dy)`` offset of ``bare_rows`` inside the
-    head-circle-subtracted interior of ``black_rows``, or None if mismatch."""
-    head_dil = _get_dilated_head_mask()
-    interior = [black_rows[y] & ~head_dil[y] for y in range(h)]
-    int_sum = sum(r.bit_count() for r in interior)
-    bare_sum = sum(r.bit_count() for r in bare_rows)
-    if int_sum == 0 or bare_sum == 0:
+def _verify_decomp_visual(
+    full_img: Image.Image,
+    full_bytes: bytes,
+    bare_bytes: bytes,
+    bw: int,
+    bh: int,
+    dx: int,
+    dy: int,
+) -> bool:
+    """True when ``S2ff00 + bare`` at ``(dx, dy)`` preserves both pixel MAE
+    and bidirectional 1-px-tolerant ink coverage against ``full_img``."""
+    w, h = full_img.size
+    hw, hh, head_bytes, _ = _get_head_gray()
+    composed_bytes = bytearray(w * h)
+    diff_sum = 0
+    for y in range(h):
+        row_off = y * w
+        h_off = y * hw
+        by = y - dy
+        for x in range(w):
+            hv = head_bytes[h_off + x] if (x < hw and y < hh) else 0
+            bx = x - dx
+            bv = bare_bytes[by * bw + bx] if (0 <= bx < bw and 0 <= by < bh) else 0
+            composed = hv if hv > bv else bv
+            composed_bytes[row_off + x] = composed
+            diff_sum += abs(composed - full_bytes[row_off + x])
+    if diff_sum / (w * h) > _MAX_DECOMP_MAE:
+        return False
+    full_dil = full_img.filter(ImageFilter.MaxFilter(3)).tobytes()
+    comp_dil = Image.frombytes("L", (w, h), bytes(composed_bytes)).filter(ImageFilter.MaxFilter(3)).tobytes()
+    full_ink = sum(1 for v in full_bytes if v >= 56)
+    comp_ink = sum(1 for v in composed_bytes if v >= 56)
+    if full_ink == 0 or comp_ink == 0:
+        return False
+    full_hit = sum(1 for v, d in zip(full_bytes, comp_dil) if v >= 56 and d >= 56)
+    comp_hit = sum(1 for v, d in zip(composed_bytes, full_dil) if v >= 56 and d >= 56)
+    return full_hit / full_ink >= 0.96 and comp_hit / comp_ink >= 0.96
+
+
+# pylint: disable=too-many-locals
+def _find_bare_offset(symbol: str, bare_sym: str) -> Optional[Tuple[int, int]]:
+    """Find the visually exact ``(dx, dy)`` offset of ``bare_sym`` inside
+    ``symbol`` using antialiased grayscale glyphs, returning ``None`` if
+    substituting ``S2ff00 + bare_sym`` would alter the rendered visual."""
+    w, h, full_img = _render_line_gray(symbol)
+    bw, bh, bare_img = _render_line_gray(bare_sym)
+    hw, hh, _, head_dil = _get_head_gray()
+    full_bytes = full_img.tobytes()
+    bare_bytes = bare_img.tobytes()
+
+    interior = bytearray(w * h)
+    int_sum = 0
+    for y in range(h):
+        row_off = y * w
+        h_off = y * hw
+        for x in range(w):
+            hv = head_dil[h_off + x] if (x < hw and y < hh) else 0
+            iv = full_bytes[row_off + x] if hv < 32 else 0
+            interior[row_off + x] = iv
+            int_sum += iv
+    if int_sum == 0 or sum(bare_bytes) == 0:
         return None
 
-    # Dilate interior by 1 px to absorb minor TrueType hinting shifts.
-    int_dil = [0] * h
-    for y in range(h):
-        r = interior[y]
-        if not r:
-            continue
-        exp = r | (r << 1) | (r >> 1)
-        if y > 0:
-            int_dil[y - 1] |= exp
-        int_dil[y] |= exp
-        if y + 1 < h:
-            int_dil[y + 1] |= exp
-
-    best_score = -1.0
+    best_l1 = 1 << 60
     best_dx = 0
     best_dy = 0
-    box_mask = (1 << bw) - 1
     for dy in range(h - bh + 1):
         for dx in range(w - bw + 1):
-            hit_exact = 0
-            hit_near = 0
-            sub_int = 0
+            delta = 0
             for by in range(bh):
-                br = bare_rows[by]
-                ir = (interior[dy + by] >> dx) & box_mask
-                dr = (int_dil[dy + by] >> dx) & box_mask
-                hit_exact += (br & ir).bit_count()
-                hit_near += (br & dr).bit_count()
-                sub_int += ir.bit_count()
-            score = 0.50 * (hit_near / bare_sum) + 0.35 * (sub_int / int_sum) + 0.15 * (hit_exact / bare_sum)
-            if score > best_score:
-                best_score = score
+                i_off = (dy + by) * w + dx
+                b_off = by * bw
+                for bx in range(bw):
+                    iv = interior[i_off + bx]
+                    bv = bare_bytes[b_off + bx]
+                    delta += abs(iv - bv) - iv
+            l1 = int_sum + delta
+            if l1 < best_l1:
+                best_l1 = l1
                 best_dx = dx
                 best_dy = dy
 
-    return (best_dx, best_dy) if best_score >= 0.72 else None
+    if not _verify_decomp_visual(full_img, full_bytes, bare_bytes, bw, bh, best_dx, best_dy):
+        return None
+    return (best_dx, best_dy)
 
 
 def _decompose_face_symbol(symbol: str) -> _FaceDecomp:
@@ -184,7 +220,7 @@ def _decompose_face_symbol(symbol: str) -> _FaceDecomp:
         _FACE_DECOMP_CACHE[symbol] = None
         return None
 
-    w, h, _, _, _, black_rows, _, _, _ = _get_symbol_info(symbol)
+    w, h = get_symbol_size(symbol)
     if not (_HEAD_MIN_DIM <= w <= _HEAD_MAX_DIM and _HEAD_MIN_DIM <= h <= _HEAD_MAX_DIM):
         _FACE_DECOMP_CACHE[symbol] = None
         return None
@@ -201,8 +237,7 @@ def _decompose_face_symbol(symbol: str) -> _FaceDecomp:
         _FACE_DECOMP_CACHE[symbol] = None
         return None
 
-    _, _, _, _, _, bare_rows, _, _, _ = _get_symbol_info(bare_sym)
-    offset = _find_bare_offset(black_rows, w, h, bare_rows, bw, bh)
+    offset = _find_bare_offset(symbol, bare_sym)
     result: _FaceDecomp = (bare_sym, offset[0], offset[1]) if offset is not None else None
     _FACE_DECOMP_CACHE[symbol] = result
     return result

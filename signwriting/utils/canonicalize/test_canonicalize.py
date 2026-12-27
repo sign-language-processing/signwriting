@@ -3,10 +3,15 @@ import unittest
 from itertools import permutations
 
 import numpy as np
+from PIL import Image, ImageFilter
 
 from signwriting.formats.fsw_to_sign import fsw_to_sign
 from signwriting.utils.canonicalize import canonicalize
-from signwriting.utils.canonicalize.canonicalize import _order_matters, _symbols_share_ink
+from signwriting.utils.canonicalize.canonicalize import (
+    _decompose_face_symbol,
+    _order_matters,
+    _symbols_share_ink,
+)
 from signwriting.visualizer.visualize import get_symbol_size, signwriting_to_image
 
 # Real signs from the single_signs corpus, spanning a range of symbol counts
@@ -135,9 +140,9 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
 
     def test_blank_head_plus_canonical_bare_markers_matches_stacked_form(self):
         # S2ff00 + bare brows + bare mouth at standard placement converges to the
-        # exact same canonical string as stacked S30a00 + S35000!
+        # exact same canonical string as stacked S30a00 + S35000.
         stacked = canonicalize("M518x518S30a00482x482S35000482x482")
-        bare = canonicalize("M518x518S2ff00482x482S30a30489x487S35010494x506")
+        bare = canonicalize("M518x518S2ff00482x482S30a30488x488S35010495x507")
         with_redundant_blank = canonicalize("M518x518S2ff00482x482S30a00482x482S35000482x482")
         self.assertEqual(stacked, bare)
         self.assertEqual(stacked, with_redundant_blank)
@@ -237,30 +242,100 @@ class CanonicalizeMultiSignCase(unittest.TestCase):
 
 
 class CanonicalizeRenderEquivalenceCase(unittest.TestCase):
-    """Reordering only swaps symbols whose draw order is invisible, and
-    centering is a uniform translation, so the rendered image (cropped to its
-    content) is pixel-identical to the original."""
+    """Canonicalization must preserve the visual appearance of every sign:
+    reordering and centering are pixel-identical, and co-located face
+    decomposition must keep the same dimensions, low antialiased pixel error,
+    and near-100% 1-px-tolerant bidirectional ink coverage."""
 
     @staticmethod
-    def _render(fsw: str):
-        return np.array(signwriting_to_image(fsw, antialiasing=False, trust_box=False))
+    def _render(fsw: str, antialiasing: bool = False) -> np.ndarray:
+        return np.array(signwriting_to_image(fsw, antialiasing=antialiasing, trust_box=False))
+
+    @staticmethod
+    def _render_rgb(fsw: str) -> np.ndarray:
+        img = signwriting_to_image(fsw, antialiasing=True, trust_box=False)
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, (0, 0), img)
+        return np.array(bg, dtype=np.int16)
+
+    @staticmethod
+    def _ink_coverage(orig_rgb: np.ndarray, canon_rgb: np.ndarray):
+        ink1 = orig_rgb.mean(axis=-1) < 200
+        ink2 = canon_rgb.mean(axis=-1) < 200
+        dil1 = np.array(Image.fromarray((ink1 * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(3))) > 0
+        dil2 = np.array(Image.fromarray((ink2 * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(3))) > 0
+        return (
+            float((ink1 & dil2).sum()) / max(1, int(ink1.sum())),
+            float((ink2 & dil1).sum()) / max(1, int(ink2.sum())),
+        )
+
+    def _assert_visually_same(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        orig_fsw: str,
+        canon_fsw: str,
+        max_mae: float = 15.0,
+        min_cov: float = 0.98,
+        require_same_shape: bool = True,
+    ):
+        orig_rgb = self._render_rgb(orig_fsw)
+        canon_rgb = self._render_rgb(canon_fsw)
+        if require_same_shape:
+            self.assertEqual(orig_rgb.shape, canon_rgb.shape)
+        h = min(orig_rgb.shape[0], canon_rgb.shape[0])
+        w = min(orig_rgb.shape[1], canon_rgb.shape[1])
+        mae = float(np.abs(orig_rgb[:h, :w] - canon_rgb[:h, :w]).mean())
+        self.assertLessEqual(mae, max_mae, f"MAE={mae:.2f} too high for {orig_fsw} -> {canon_fsw}")
+        cov12, cov21 = self._ink_coverage(orig_rgb[:h, :w], canon_rgb[:h, :w])
+        self.assertGreaterEqual(cov12, min_cov, f"Original ink lost ({cov12:.3f}) for {orig_fsw} -> {canon_fsw}")
+        self.assertGreaterEqual(cov21, min_cov, f"Extra canonical ink ({cov21:.3f}) for {orig_fsw} -> {canon_fsw}")
 
     def test_render_unchanged(self):
         for fsw in CORPUS_SIGNS:
             with self.subTest(fsw=fsw):
                 canon = canonicalize(fsw)
-                original = self._render(fsw)
-                canonical = self._render(canon)
-                self.assertEqual(original.shape, canonical.shape)
                 orig_syms = sorted(s["symbol"] for s in fsw_to_sign(fsw)["symbols"])
                 canon_syms = sorted(s["symbol"] for s in fsw_to_sign(canon)["symbols"])
                 if orig_syms == canon_syms:
+                    original = self._render(fsw, antialiasing=False)
+                    canonical = self._render(canon, antialiasing=False)
+                    self.assertEqual(original.shape, canonical.shape)
                     self.assertTrue(np.array_equal(original, canonical))
                 else:
-                    # Co-located fill=0 faces decomposed into 1 head + bare overlays:
-                    # TrueType glyph hinting differs by a handful of fringe pixels (<3% of box).
-                    diff_frac = float(np.mean(np.any(original != canonical, axis=-1)))
-                    self.assertLess(diff_frac, 0.03)
+                    self._assert_visually_same(fsw, canon)
+
+    def test_colocated_face_canonicalization_preserves_visual(self):
+        face_cases = [
+            "M518x518S30a00482x482S35000482x482",
+            "M518x518S35000482x482S30a00482x482",
+            "M518x518S2ff00482x482S30a30488x488S35010495x507",
+            "M518x518S2ff00482x482S30a00482x482S35000482x482",
+            "M518x518S2ff00482x482S35010494x492",
+            "M518x518S2ff03482x465S34000482x465",
+            "M518x590S34900482x413S36400482x448S34700482x483",
+            "M518x550S30a00482x458S34700482x458S34d00482x507",
+        ]
+        for fsw in face_cases:
+            with self.subTest(fsw=fsw):
+                self._assert_visually_same(fsw, canonicalize(fsw))
+
+    def test_every_decomposable_face_matches_visual(self):
+        # Every full-head symbol that _decompose_face_symbol decomposes must
+        # render visually identically to S2ff00 + bare marker at (dx, dy).
+        for base in range(0x30a, 0x36d):
+            for fill in range(6):
+                sym = f"S{base:03x}{fill}0"
+                decomp = _decompose_face_symbol(sym)
+                if decomp is None:
+                    continue
+                bare_sym, dx, dy = decomp
+                with self.subTest(sym=sym, bare=bare_sym, dx=dx, dy=dy):
+                    self._assert_visually_same(
+                        f"M518x518{sym}482x482",
+                        f"M518x518S2ff00482x482{bare_sym}{482 + dx}x{482 + dy}",
+                        max_mae=12.5,
+                        min_cov=0.96,
+                        require_same_shape=False,
+                    )
 
 
 if __name__ == "__main__":
