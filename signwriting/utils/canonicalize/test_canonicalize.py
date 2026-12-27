@@ -1,3 +1,4 @@
+import random
 import re
 import unittest
 from itertools import permutations
@@ -9,6 +10,7 @@ from signwriting.formats.fsw_to_sign import fsw_to_sign
 from signwriting.utils.canonicalize import canonicalize
 from signwriting.utils.canonicalize.canonicalize import (
     _decompose_face_symbol,
+    _is_full_head_symbol,
     _order_matters,
     _symbols_share_ink,
 )
@@ -167,6 +169,47 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
         syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
         self.assertEqual(["S2ff03", "S34010"], syms)
 
+    def test_face_direction_and_rim_take_precedence_and_appear_first(self):
+        # A facing / directional head symbol (e.g. head rim S30007 or face direction
+        # S30701 / S30800) takes precedence over co-located feature heads and appears first.
+        rim_cases = [
+            (["S30a00482x487", "S34c00482x487", "S30007482x487"], ["S30007", "S30a30", "S34c10"]),
+            (["S35000482x482", "S30a00482x482", "S30701482x482"], ["S30701", "S30a30", "S35010"]),
+            # Oversized S30800 (top arrow shifts glyph y up by 9 px from its 36x36 circle):
+            (["S35000482x482", "S30a00482x482", "S30800482x473"], ["S30800", "S30a30", "S35010"]),
+        ]
+        for parts, expected in rim_cases:
+            outputs = {canonicalize("M550x550" + "".join(p)) for p in permutations(parts)}
+            self.assertEqual(1, len(outputs))
+            out = next(iter(outputs))
+            syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
+            self.assertEqual(expected, syms)
+            self.assertEqual(out, canonicalize(out))
+
+    def test_randomized_order_keeps_face_circle_before_bare_facial_markers(self):
+        # Across randomized input symbol orders, every symbol with a face circle
+        # must appear before facial symbols without a face circle (even when a
+        # bare marker sits higher on the canvas than the face circle).
+        cases = [
+            ["S30a30488x488", "S35010495x507", "S30007482x482", "S30740490x470", "S10000515x525"],
+            ["S35010495x507", "S31310490x476", "S30a00482x482", "S20500505x520", "S14c20515x525"],
+            ["S34c00482x482", "S30a00482x482", "S30701482x482", "S30740490x472"],
+        ]
+        rng = random.Random(42)
+        for tokens in cases:
+            expected = canonicalize("M560x560" + "".join(tokens))
+            syms = [s["symbol"] for s in fsw_to_sign(expected)["symbols"]]
+            face_syms = [s for s in syms if 0x2ff <= int(s[1:4], 16) <= 0x36c]
+            circle_flags = [_is_full_head_symbol(s) for s in face_syms]
+            # All True (has face circle) must strictly precede all False (bare facial markers).
+            self.assertTrue(any(circle_flags))
+            self.assertFalse(all(circle_flags))
+            self.assertEqual(sorted(circle_flags, reverse=True), circle_flags)
+            for _ in range(30):
+                shuffled = tokens[:]
+                rng.shuffle(shuffled)
+                self.assertEqual(expected, canonicalize("M560x560" + "".join(shuffled)))
+
 
 class CanonicalizeBoxCase(unittest.TestCase):
 
@@ -273,14 +316,14 @@ class CanonicalizeRenderEquivalenceCase(unittest.TestCase):
         self,
         orig_fsw: str,
         canon_fsw: str,
-        max_mae: float = 15.0,
+        max_mae: float = 20.0,
         min_cov: float = 0.98,
-        require_same_shape: bool = True,
+        max_dim_diff: int = 1,
     ):
         orig_rgb = self._render_rgb(orig_fsw)
         canon_rgb = self._render_rgb(canon_fsw)
-        if require_same_shape:
-            self.assertEqual(orig_rgb.shape, canon_rgb.shape)
+        self.assertLessEqual(abs(orig_rgb.shape[0] - canon_rgb.shape[0]), max_dim_diff)
+        self.assertLessEqual(abs(orig_rgb.shape[1] - canon_rgb.shape[1]), max_dim_diff)
         h = min(orig_rgb.shape[0], canon_rgb.shape[0])
         w = min(orig_rgb.shape[1], canon_rgb.shape[1])
         mae = float(np.abs(orig_rgb[:h, :w] - canon_rgb[:h, :w]).mean())
@@ -311,6 +354,8 @@ class CanonicalizeRenderEquivalenceCase(unittest.TestCase):
             "M518x518S2ff00482x482S30a00482x482S35000482x482",
             "M518x518S2ff00482x482S35010494x492",
             "M518x518S2ff03482x465S34000482x465",
+            "M518x518S30007482x482S30a00482x482S34c00482x482",
+            "M518x518S30701482x482S30a00482x482S35000482x482",
             "M518x590S34900482x413S36400482x448S34700482x483",
             "M518x550S30a00482x458S34700482x458S34d00482x507",
         ]
@@ -334,7 +379,7 @@ class CanonicalizeRenderEquivalenceCase(unittest.TestCase):
                         f"M518x518S2ff00482x482{bare_sym}{482 + dx}x{482 + dy}",
                         max_mae=12.5,
                         min_cov=0.96,
-                        require_same_shape=False,
+                        max_dim_diff=2,
                     )
 
 

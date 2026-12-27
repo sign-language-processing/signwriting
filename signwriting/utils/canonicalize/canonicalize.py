@@ -30,16 +30,24 @@ _BOX_RE = re.compile(r"([BLMR])\d{3}x\d{3}")
 _SYMBOL_RE = re.compile(r"(S[123][0-9a-f]{2}[0-5][0-9a-f])(\d{3})x(\d{3})")
 
 
-def _category_rank(base: int) -> int:
-    if 0x2ff <= base <= 0x36c:  # faces
+_FACE_MIN, _FACE_MAX = 0x2ff, 0x36c
+_HEAD_SHAPE_MAX = 0x309  # Head (S2ff), Head Rims (S300), Head Movement (S301-S306), Face Direction (S307-S309)
+
+
+def _category_rank(base: int, has_circle: bool = False) -> int:
+    if _FACE_MIN <= base <= _HEAD_SHAPE_MAX and has_circle:  # head / face direction / rim with circle
         return 0
-    if base >= 0x36d:  # other: head, trunk, limbs, location, punctuation
+    if _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX and has_circle:  # facial feature with face circle
         return 1
-    if base <= 0x204:  # hands
+    if _FACE_MIN <= base <= _FACE_MAX:  # bare facial symbol without face circle
         return 2
-    if base <= 0x220:  # contact
+    if base >= 0x36d:  # other: trunk, limbs, location, punctuation
         return 3
-    return 4  # movement (0x221-0x2fe)
+    if base <= 0x204:  # hands
+        return 4
+    if base <= 0x220:  # contact
+        return 5
+    return 6  # movement (0x221-0x2fe)
 
 
 # A sign's center pivot, ported from @sutton-signwriting/font-ttf signNormalize:
@@ -62,6 +70,8 @@ _FaceDecomp = Optional[Tuple[str, int, int]]
 _FACE_DECOMP_CACHE: Dict[str, _FaceDecomp] = {}
 # Inverse lookup: bare_symbol -> (head_symbol, dx, dy), populated lazily for exact-placement promotion.
 _BARE_TO_HEAD_CACHE: Dict[str, Optional[Tuple[str, int, int]]] = {}
+# (hdx, hdy) offset of the 36x36 head circle inside a face glyph, or None if no face circle.
+_HEAD_CIRCLE_CACHE: Dict[str, Optional[Tuple[int, int]]] = {}
 _HEAD_GRAY: Optional[Tuple[int, int, bytes, bytes]] = None
 
 _FACE_FEATURE_MIN, _FACE_FEATURE_MAX = 0x30a, 0x36c
@@ -90,15 +100,68 @@ def _get_head_gray() -> Tuple[int, int, bytes, bytes]:
     return _HEAD_GRAY
 
 
-def _is_full_head_symbol(symbol: str) -> bool:
-    """True for full facial-circle glyphs (S2ffxx or S30a..S36c with >=34x34 box)."""
+def _head_circle_offset(symbol: str) -> Optional[Tuple[int, int]]:  # pylint: disable=too-many-locals
+    """Return ``(hdx, hdy)`` of the 36x36 face circle inside ``symbol``, or
+    ``None`` when ``symbol`` is not a face-circle glyph."""
+    if symbol in _HEAD_CIRCLE_CACHE:
+        return _HEAD_CIRCLE_CACHE[symbol]
+
     base = int(symbol[1:4], 16)
-    if base == 0x2ff:
-        return True
-    if not _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX:
-        return False
-    w, h, *_ = _get_symbol_info(symbol)
-    return w >= _HEAD_MIN_DIM and h >= _HEAD_MIN_DIM
+    if not _FACE_MIN <= base <= _FACE_MAX:
+        _HEAD_CIRCLE_CACHE[symbol] = None
+        return None
+
+    w, h = get_symbol_size(symbol)
+    if w < _HEAD_MIN_DIM or h < _HEAD_MIN_DIM:
+        _HEAD_CIRCLE_CACHE[symbol] = None
+        return None
+    if w <= _HEAD_MAX_DIM and h <= _HEAD_MAX_DIM:
+        _HEAD_CIRCLE_CACHE[symbol] = (0, 0)
+        return (0, 0)
+
+    # Oversized head glyph (e.g. S301-S309 head movement / face direction with
+    # arrow above the circle, S2ff2x, S36a00): locate the 36x36 circle inside it.
+    _, _, full_img = _render_line_gray(symbol)
+    dil_bytes = full_img.filter(ImageFilter.MaxFilter(3)).tobytes()
+    hw, hh, head_bytes, _ = _get_head_gray()
+    head_pts = [(x, y) for y in range(hh) for x in range(hw) if head_bytes[y * hw + x] >= 56]
+    if not head_pts:
+        _HEAD_CIRCLE_CACHE[symbol] = None
+        return None
+    best_rec = 0.0
+    best_off = (0, 0)
+    for dy in range(max(1, h - hh + 1)):
+        for dx in range(max(1, w - hw + 1)):
+            hits = sum(
+                1
+                for hx, hy in head_pts
+                if dx + hx < w and dy + hy < h and dil_bytes[(dy + hy) * w + (dx + hx)] >= 56
+            )
+            rec = hits / len(head_pts)
+            if rec > best_rec:
+                best_rec = rec
+                best_off = (dx, dy)
+    res: Optional[Tuple[int, int]] = best_off if best_rec >= 0.75 else None
+    _HEAD_CIRCLE_CACHE[symbol] = res
+    return res
+
+
+def _is_full_head_symbol(symbol: str) -> bool:
+    """True for facial glyphs that include the face circle (``S2ff..S36c``)."""
+    return _head_circle_offset(symbol) is not None
+
+
+def _host_priority(symbol: str, is_decomposable: bool) -> Tuple[int, str]:
+    """Deterministic host-head precedence when multiple heads share a circle:
+    1. Structural / directional head symbols (``S2ff`` non-blank, ``S300..S309``)
+    2. Non-decomposable feature heads (e.g. ``S36a00``, ``S33000``, ``S31700``)
+    3. Decomposable feature heads (``S30a..S36c``), lowest symbol key first."""
+    base = int(symbol[1:4], 16)
+    if base <= _HEAD_SHAPE_MAX:
+        return (0, symbol)
+    if not is_decomposable:
+        return (1, symbol)
+    return (2, symbol)
 
 
 def _bare_fill_for_head(base_hex: str, fill: int, rot: str) -> Optional[int]:
@@ -306,7 +369,12 @@ def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str,
     if not blank_heads:
         return matches
 
-    occupied = {(x, y) for sym, x, y in matches if sym != "S2ff00" and _is_full_head_symbol(sym)}
+    occupied = set()
+    for sym, x, y in matches:
+        if sym != "S2ff00":
+            off = _head_circle_offset(sym)
+            if off is not None:
+                occupied.add((x + off[0], y + off[1]))
     promoted: Dict[int, Optional[Tuple[str, int, int]]] = {}
     used_bare = set()
     for bi in blank_heads:
@@ -340,13 +408,26 @@ def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tupl
     if len(matches) < 2:
         return matches
 
-    head_groups: Dict[Tuple[int, int], List[int]] = {}
+    # Group full-head symbols by their 36x36 face-circle anchor (allowing +/-1 px
+    # tolerance for oversized S301-S309 directional glyphs whose top arrow shifts
+    # the bounding box by 1 px relative to standard 36x36 heads).
+    head_groups: List[Tuple[int, int, List[int]]] = []
     for idx, (sym, x, y) in enumerate(matches):
-        if _is_full_head_symbol(sym):
-            head_groups.setdefault((x, y), []).append(idx)
+        off = _head_circle_offset(sym)
+        if off is None:
+            continue
+        cx, cy = x + off[0], y + off[1]
+        placed = False
+        for gx, gy, idxs in head_groups:
+            if abs(cx - gx) <= 1 and abs(cy - gy) <= 1:
+                idxs.append(idx)
+                placed = True
+                break
+        if not placed:
+            head_groups.append((cx, cy, [idx]))
 
     rewritten: Dict[int, Optional[Tuple[str, int, int]]] = {}
-    for (hx, hy), idxs in head_groups.items():
+    for _, _, idxs in head_groups:
         if len(idxs) < 2:
             continue
         non_blank = [i for i in idxs if matches[i][0] != "S2ff00"]
@@ -361,7 +442,10 @@ def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tupl
             continue
 
         decomps = {i: _decompose_face_symbol(matches[i][0]) for i in non_blank}
-        host = min(non_blank, key=lambda i, d=decomps: (0 if d[i] is None else 1, matches[i][0]))
+        host = min(non_blank, key=lambda i, d=decomps: _host_priority(matches[i][0], d[i] is not None))
+        host_sym, host_x, host_y = matches[host]
+        host_off = _head_circle_offset(host_sym) or (0, 0)
+        hx, hy = host_x + host_off[0], host_y + host_off[1]
         for i in non_blank:
             if i == host:
                 continue
@@ -391,7 +475,7 @@ def _load_symbol(symbol: str) -> _SymbolInfo:
     masks for a symbol rendered at the origin."""
     width, height = get_symbol_size(symbol)
     base = int(symbol[1:4], 16)
-    cat_rank = _category_rank(base)
+    cat_rank = _category_rank(base, _is_full_head_symbol(symbol))
     is_hcenter = _HCENTER_MIN <= base <= _HCENTER_MAX
     is_vcenter = _VCENTER_MIN <= base <= _VCENTER_MAX
 

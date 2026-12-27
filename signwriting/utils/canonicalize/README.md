@@ -30,12 +30,15 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
    (`S2ff00482x482S30a30489x487S35010495x506`). Before sorting, `canonicalize`
    unifies both to a single form with **one real `fill=0` face head plus bare
    markers for all remaining features at that same head**:
-   - When multiple full-head symbols share the exact same `(x, y)`, drop any
-     redundant plain `S2ff00`, keep one deterministic host head (preferring any
-     non-decomposable head such as `S36a00` or rotated `S2ff03`, else lowest
-     symbol key), and rewrite the remaining co-located heads to their bare fill
-     (`fill=3/4/5` for bilateral brows/eyes/cheeks; `fill=1` for centered
-     mouths/nose/forehead/gaze) at the font-aligned `(x + dx, y + dy)` offset.
+   - When multiple full-head symbols share the same face circle, drop any
+     redundant plain `S2ff00`, keep one deterministic host head — giving top
+     precedence to structural/directional head symbols (`S2ff` non-blank,
+     head rims `S300`, head movement `S301-S306`, face direction `S307-S309`),
+     then non-decomposable feature heads (such as `S36a00` or `S33000`), else
+     lowest symbol key — and rewrite the remaining co-located feature heads to
+     their bare fill (`fill=3/4/5` for bilateral brows/eyes/cheeks; `fill=1`
+     for centered mouths/nose/forehead/gaze) at the font-aligned
+     `(hx + dx, hy + dy)` offset.
    - When a plain `S2ff00` has bare feature marker(s) sitting at their exact
      canonical placement (`±1 px`), promote the first matching marker into its
      real `fill=0` head symbol and drop `S2ff00`; custom-shifted bare markers
@@ -47,13 +50,15 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
    on a single anchor point (e.g. eyes `S31400` and mouth `S33e00` both at
    `482x482`), which position alone can't separate.
 
-   | Rank | Category  | Base range  |
-   | ---- | --------- | ----------- |
-   | 0    | faces     | `S2ff-S36c` |
-   | 1    | other     | `S36d+`     |
-   | 2    | hands     | `S100-S204` |
-   | 3    | contact   | `S205-S220` |
-   | 4    | movement  | `S221-S2fe` |
+   | Rank | Category                  | Base range                     |
+   | ---- | ------------------------- | ------------------------------ |
+   | 0    | head / face direction     | `S2ff-S309` (with face circle) |
+   | 1    | face feature (full head)  | `S30a-S36c` (with face circle) |
+   | 2    | bare facial markers       | `S2ff-S36c` (no face circle)   |
+   | 3    | other                     | `S36d+`                        |
+   | 4    | hands                     | `S100-S204`                    |
+   | 5    | contact                   | `S205-S220`                    |
+   | 6    | movement                  | `S221-S2fe`                    |
 
    This order was derived empirically: across the `single_signs` corpus, for
    every pair of categories the dominant writing order is faces → other →
