@@ -1,9 +1,11 @@
 """Rewrite a single FSW sign with its symbols in a canonical order.
 
-Symbols are sorted by ISWA category, then top-to-bottom, left-to-right and
-finally by symbol key within a category. The category order (faces first,
-movement last) was derived empirically from the single_signs corpus - see
-README.md.
+Before sorting, co-located facial markers sharing the same face circle are
+unified into one full-head symbol plus bare feature overlays (and a standalone
+blank ``S2ff00`` with a bare feature at its canonical placement is promoted to
+that full-head symbol). Symbols are then sorted by ISWA category (face circles,
+bare facial markers, other, hands, contact, movement), then top-to-bottom,
+left-to-right, and finally by symbol key within a category.
 
 The one wrinkle is overlapping glyphs. When two symbols' inked pixels
 overlap, one is drawn on top of the other - but that only matters if the
@@ -31,26 +33,9 @@ from signwriting.visualizer.visualize import get_font, get_symbol_size
 _BOX_RE = re.compile(r"([BLMR])\d{3}x\d{3}")
 _SYMBOL_RE = re.compile(r"(S[123][0-9a-f]{2}[0-5][0-9a-f])(\d{3})x(\d{3})")
 
-
 _FACE_MIN, _FACE_MAX = 0x2ff, 0x36c
 _HEAD_SHAPE_MAX = 0x309  # Head (S2ff), Head Rims (S300), Head Movement (S301-S306), Face Direction (S307-S309)
-
-
-def _category_rank(base: int, has_circle: bool = False) -> int:
-    if _FACE_MIN <= base <= _HEAD_SHAPE_MAX and has_circle:  # head / face direction / rim with circle
-        return 0
-    if _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX and has_circle:  # facial feature with face circle
-        return 1
-    if _FACE_MIN <= base <= _FACE_MAX:  # bare facial symbol without face circle
-        return 2
-    if base >= 0x36d:  # other: trunk, limbs, location, punctuation
-        return 3
-    if base <= 0x204:  # hands
-        return 4
-    if base <= 0x220:  # contact
-        return 5
-    return 6  # movement (0x221-0x2fe)
-
+_PROMOTE_TOLERANCE_PX = 1
 
 # A sign's center pivot, ported from @sutton-signwriting/font-ttf signNormalize:
 # when a sign contains a face it is centered horizontally on the face, when it
@@ -67,61 +52,50 @@ _BITREV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 _SymbolInfo = Tuple[int, int, int, bool, bool, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], bool]
 _SYMBOL_CACHE: Dict[str, _SymbolInfo] = {}
 
-# Precomputed face composition table built from signwriting-fonts
-# (SuttonSignWritingOneD.ttf) via build_face_decompositions.py.
-_FaceDecomp = Optional[Tuple[str, int, int]]
+# Precomputed face composition table built via build_face_decompositions.py.
+# _HEAD_CIRCLE_OFFSET is the authoritative set of all face-circle glyphs in
+# S2ff..S36c and maps each to the (hdx, hdy) offset of its 36x36 circle.
 _FACE_DATA = json.loads(Path(__file__).with_name("face_decompositions.json").read_text(encoding="utf-8"))
 _FACE_DECOMPOSITIONS: Dict[str, Tuple[str, int, int]] = {
     sym: (bare, int(dx), int(dy)) for sym, (bare, dx, dy) in _FACE_DATA["decompositions"].items()
 }
-_OVERSIZED_HEAD_CIRCLES: Dict[str, Tuple[int, int]] = {
+_HEAD_CIRCLE_OFFSET: Dict[str, Tuple[int, int]] = {sym: (0, 0) for sym in _FACE_DECOMPOSITIONS}
+_HEAD_CIRCLE_OFFSET.update({
     sym: (int(dx), int(dy)) for sym, (dx, dy) in _FACE_DATA["head_circles"].items()
-}
+})
 _BARE_TO_HEADS: Dict[str, List[Tuple[str, int, int]]] = {}
 for _head_sym, (_bare_sym, _dx, _dy) in sorted(_FACE_DECOMPOSITIONS.items()):
     _BARE_TO_HEADS.setdefault(_bare_sym, []).append((_head_sym, _dx, _dy))
 
-_FACE_FEATURE_MIN, _FACE_FEATURE_MAX = 0x30a, 0x36c
-_HEAD_MIN_DIM = 34
-_HEAD_MAX_DIM = 40
-_PROMOTE_TOLERANCE_PX = 1
-
-
-def _head_circle_offset(symbol: str) -> Optional[Tuple[int, int]]:
-    """Return ``(hdx, hdy)`` of the 36x36 face circle inside ``symbol``, or
-    ``None`` when ``symbol`` is not a face-circle glyph."""
-    base = int(symbol[1:4], 16)
-    if not _FACE_MIN <= base <= _FACE_MAX:
-        return None
-    if symbol in _OVERSIZED_HEAD_CIRCLES:
-        return _OVERSIZED_HEAD_CIRCLES[symbol]
-    w, h = get_symbol_size(symbol)
-    if _HEAD_MIN_DIM <= w <= _HEAD_MAX_DIM and _HEAD_MIN_DIM <= h <= _HEAD_MAX_DIM:
-        return (0, 0)
-    return None
-
 
 def _is_full_head_symbol(symbol: str) -> bool:
-    """True for facial glyphs that include the face circle (``S2ff..S36c``)."""
-    return _head_circle_offset(symbol) is not None
+    """True for facial glyphs that include the ``S2ff00`` face circle."""
+    return symbol in _HEAD_CIRCLE_OFFSET
 
 
-def _host_priority(symbol: str, is_decomposable: bool) -> Tuple[int, str]:
+def _category_rank(base: int, has_circle: bool = False) -> int:
+    if _FACE_MIN <= base <= _FACE_MAX:
+        # Face-circle heads (and open-top S2ff1x sequential heads) precede bare facial markers.
+        return 0 if (has_circle or base == _FACE_MIN) else 1
+    if base >= 0x36d:  # other: trunk, limbs, location, punctuation
+        return 2
+    if base <= 0x204:  # hands
+        return 3
+    if base <= 0x220:  # contact
+        return 4
+    return 5  # movement (0x221-0x2fe)
+
+
+def _host_priority(symbol: str) -> Tuple[int, str]:
     """Deterministic host-head precedence when multiple heads share a circle:
     1. Structural / directional head symbols (``S2ff`` non-blank, ``S300..S309``)
     2. Non-decomposable feature heads (e.g. ``S36a00``, ``S33000``, ``S31700``)
     3. Decomposable feature heads (``S30a..S36c``), lowest symbol key first."""
-    base = int(symbol[1:4], 16)
-    if base <= _HEAD_SHAPE_MAX:
+    if int(symbol[1:4], 16) <= _HEAD_SHAPE_MAX:
         return (0, symbol)
-    if not is_decomposable:
+    if symbol not in _FACE_DECOMPOSITIONS:
         return (1, symbol)
     return (2, symbol)
-
-
-def _decompose_face_symbol(symbol: str) -> _FaceDecomp:
-    """Look up ``(bare_symbol, dx, dy)`` for a full-head face feature symbol."""
-    return _FACE_DECOMPOSITIONS.get(symbol)
 
 
 def _apply_rewrites(
@@ -139,100 +113,118 @@ def _apply_rewrites(
     return out
 
 
-# pylint: disable=too-many-locals
 def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
-    """Promote a plain blank ``S2ff00`` plus a bare marker at its exact
-    canonical placement into a single real full-head symbol."""
-    blank_heads = [i for i, (sym, _, _) in enumerate(matches) if sym == "S2ff00"]
-    if not blank_heads:
-        return matches
-
-    occupied = set()
-    for sym, x, y in matches:
-        if sym != "S2ff00":
-            off = _head_circle_offset(sym)
-            if off is not None:
-                occupied.add((x + off[0], y + off[1]))
+    """Promote a standalone ``S2ff00`` plus a bare marker at its canonical
+    placement into a single full-head symbol."""
     promoted: Dict[int, Optional[Tuple[str, int, int]]] = {}
     used_bare = set()
-    for bi in blank_heads:
-        _, hx, hy = matches[bi]
-        if (hx, hy) in occupied:
+    for bi, (sym, hx, hy) in enumerate(matches):
+        if sym != "S2ff00":
             continue
-        candidates = []
-        for j, (sym, bx, by) in enumerate(matches):
+        best: Optional[Tuple[str, int]] = None
+        for j, (bsym, bx, by) in enumerate(matches):
             if j == bi or j in used_bare:
                 continue
-            for head_sym, dx, dy in _BARE_TO_HEADS.get(sym, ()):
+            for head_sym, dx, dy in _BARE_TO_HEADS.get(bsym, ()):
                 if abs((hx + dx) - bx) <= _PROMOTE_TOLERANCE_PX and abs((hy + dy) - by) <= _PROMOTE_TOLERANCE_PX:
-                    candidates.append((head_sym, j))
+                    if best is None or (head_sym, j) < best:
+                        best = (head_sym, j)
                     break
-        if candidates:
-            candidates.sort()
-            best_head, best_j = candidates[0]
-            promoted[bi] = (best_head, hx, hy)
-            promoted[best_j] = None
-            used_bare.add(best_j)
+        if best is not None:
+            promoted[bi] = (best[0], hx, hy)
+            promoted[best[1]] = None
+            used_bare.add(best[1])
 
     return _apply_rewrites(matches, promoted) if promoted else matches
 
 
-# pylint: disable=too-many-locals,too-many-branches
+def _head_components(
+    heads: List[Tuple[int, str, int, int, int, int]],
+) -> List[List[Tuple[int, str, int, int, int, int]]]:
+    """Group full-head symbols into connected components under +/-1 px circle
+    anchor distance so grouping is permutation-invariant and idempotent."""
+    m = len(heads)
+    visited = [False] * m
+    components: List[List[Tuple[int, str, int, int, int, int]]] = []
+    for start in range(m):
+        if visited[start]:
+            continue
+        comp = []
+        stack = [start]
+        visited[start] = True
+        while stack:
+            u = stack.pop()
+            comp.append(heads[u])
+            ux, uy = heads[u][4], heads[u][5]
+            for v in range(m):
+                if not visited[v] and abs(ux - heads[v][4]) <= 1 and abs(uy - heads[v][5]) <= 1:
+                    visited[v] = True
+                    stack.append(v)
+        if len(comp) >= 2:
+            components.append(comp)
+    return components
+
+
+def _rewrite_head_group(
+    comp: List[Tuple[int, str, int, int, int, int]],
+    rewritten: Dict[int, Optional[Tuple[str, int, int]]],
+) -> None:
+    non_blank = [h for h in comp if h[1] != "S2ff00"]
+    if not non_blank:
+        keep_idx = min(comp, key=lambda h: (h[3], h[2], h[0]))[0]
+        for h in comp:
+            if h[0] != keep_idx:
+                rewritten[h[0]] = None
+        return
+
+    for h in comp:
+        if h[1] == "S2ff00":
+            rewritten[h[0]] = None
+    if len(non_blank) == 1:
+        return
+
+    host = min(non_blank, key=lambda h: (_host_priority(h[1]), h[3], h[2]))
+    hx, hy = host[4], host[5]
+    seen_syms = {host[1]}
+    for idx, sym, _, _, _, _ in sorted(non_blank, key=lambda h: (h[1], h[3], h[2])):
+        if idx == host[0]:
+            continue
+        if sym in seen_syms:
+            rewritten[idx] = None
+            continue
+        seen_syms.add(sym)
+        dec = _FACE_DECOMPOSITIONS.get(sym)
+        if dec is not None:
+            rewritten[idx] = (dec[0], hx + dec[1], hy + dec[2])
+
+
 def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
     """Normalize facial markers sharing the same head placement so each head
-    carries exactly one full-head ``fill=0`` symbol followed by bare markers."""
+    carries one full-head symbol followed by bare feature overlays."""
     if len(matches) < 2:
         return matches
 
-    # Group full-head symbols by their 36x36 face-circle anchor (allowing +/-1 px
-    # tolerance for oversized S301-S309 directional glyphs whose top arrow shifts
-    # the bounding box by 1 px relative to standard 36x36 heads).
-    head_groups: List[Tuple[int, int, List[int]]] = []
+    heads: List[Tuple[int, str, int, int, int, int]] = []
+    has_blank = False
+    head_offset_get = _HEAD_CIRCLE_OFFSET.get
     for idx, (sym, x, y) in enumerate(matches):
-        off = _head_circle_offset(sym)
-        if off is None:
-            continue
-        cx, cy = x + off[0], y + off[1]
-        placed = False
-        for gx, gy, idxs in head_groups:
-            if abs(cx - gx) <= 1 and abs(cy - gy) <= 1:
-                idxs.append(idx)
-                placed = True
-                break
-        if not placed:
-            head_groups.append((cx, cy, [idx]))
+        off = head_offset_get(sym)
+        if off is not None:
+            heads.append((idx, sym, x, y, x + off[0], y + off[1]))
+            if sym == "S2ff00":
+                has_blank = True
+
+    if len(heads) < 2 and not has_blank:
+        return matches
 
     rewritten: Dict[int, Optional[Tuple[str, int, int]]] = {}
-    for _, _, idxs in head_groups:
-        if len(idxs) < 2:
-            continue
-        non_blank = [i for i in idxs if matches[i][0] != "S2ff00"]
-        if not non_blank:
-            for i in idxs[1:]:
-                rewritten[i] = None
-            continue
-        for i in idxs:
-            if matches[i][0] == "S2ff00":
-                rewritten[i] = None
-        if len(non_blank) == 1:
-            continue
-
-        decomps = {i: _decompose_face_symbol(matches[i][0]) for i in non_blank}
-        host = min(non_blank, key=lambda i, d=decomps: _host_priority(matches[i][0], d[i] is not None))
-        host_sym, host_x, host_y = matches[host]
-        host_off = _head_circle_offset(host_sym) or (0, 0)
-        hx, hy = host_x + host_off[0], host_y + host_off[1]
-        for i in non_blank:
-            if i == host:
-                continue
-            dec = decomps[i]
-            if dec is not None:
-                bare_sym, dx, dy = dec
-                rewritten[i] = (bare_sym, hx + dx, hy + dy)
+    if len(heads) >= 2:
+        for comp in _head_components(heads):
+            _rewrite_head_group(comp, rewritten)
 
     if rewritten:
         matches = _apply_rewrites(matches, rewritten)
-    return _promote_blank_heads(matches)
+    return _promote_blank_heads(matches) if has_blank else matches
 
 
 def _bitmap_rows(image: Image.Image, width: int, height: int) -> Tuple[int, ...]:
@@ -495,15 +487,18 @@ def _canonicalize_sign(fsw: str) -> str:
 
 
 def canonicalize(fsw: str) -> str:
-    """Rewrite each FSW sign with its symbols in canonical order, centered, with
-    a tight box.
+    """Rewrite each FSW sign with normalized co-located face markers, symbols
+    in canonical order, centered, with a tight box.
 
-    Symbols are ordered by category (faces, other, hands, contact, movement)
-    and within a category top-to-bottom, then left-to-right, then by symbol
-    key (which orders symbols stacked on one point); overlapping symbols
-    keep their original relative order so the rendered image is unchanged. Each
-    sign is then centered on (500, 500) - on its face/trunk when present,
-    otherwise on its bounding box - and the box recomputed to fit tightly.
+    Co-located face markers sharing a circle are unified into one full-head
+    symbol plus bare feature overlays (and a standalone ``S2ff00`` with a bare
+    marker at its canonical offset is promoted to that full-head symbol).
+    Symbols are then ordered by category (face circles, bare facial markers,
+    other, hands, contact, movement) and within a category top-to-bottom,
+    left-to-right, then by symbol key; overlapping symbols whose draw order is
+    visible keep their original relative order. Each sign is centered on
+    (500, 500) - on its face/trunk when present, otherwise on its bounding box
+    - and the box recomputed to fit tightly.
 
     ``fsw`` may hold multiple whitespace-separated signs; each is canonicalized
     independently (``fsw_to_sign`` greedily absorbs every symbol into the first

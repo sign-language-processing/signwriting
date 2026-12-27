@@ -1,7 +1,8 @@
 # canonicalize
 
-Rewrite a single SignWriting sign so its symbols are listed in a canonical
-order, the sign is centered, and its box fits tightly.
+Rewrite a single SignWriting sign so co-located face markers are normalized,
+symbols are listed in a canonical order, the sign is centered, and its box fits
+tightly.
 
 ```python
 from signwriting.utils.canonicalize import canonicalize
@@ -23,64 +24,67 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
 
 ## Algorithm
 
-1. **Normalize co-located face markers.** Annotators write multi-feature faces
-   in two incompatible ways: stacking multiple full-head `fill=0` glyphs at the
-   same `(x, y)` (e.g. `S30a00482x482S35000482x482`), or placing bare feature
-   overlays inside a blank `S2ff00` circle
-   (`S2ff00482x482S30a30489x487S35010495x506`). Before sorting, `canonicalize`
-   unifies both to a single form with **one real `fill=0` face head plus bare
-   markers for all remaining features at that same head**:
-   - When multiple full-head symbols share the same face circle, drop any
-     redundant plain `S2ff00`, keep one deterministic host head — giving top
-     precedence to structural/directional head symbols (`S2ff` non-blank,
-     head rims `S300`, head movement `S301-S306`, face direction `S307-S309`),
-     then non-decomposable feature heads (such as `S36a00` or `S33000`), else
-     lowest symbol key — and rewrite the remaining co-located feature heads to
-     their bare fill (`fill=3/4/5` for bilateral brows/eyes/cheeks; `fill=1`
-     for centered mouths/nose/forehead/gaze) at the font-aligned
-     `(hx + dx, hy + dy)` offset.
-   - When a plain `S2ff00` has bare feature marker(s) sitting at their exact
-     canonical placement (`±1 px`), promote the first matching marker into its
-     real `fill=0` head symbol and drop `S2ff00`; custom-shifted bare markers
-     and distinct-position multi-head snowmen are left untouched.
-   - The full-head ↔ bare decomposition table and oversized head-circle offsets
-     are stored in `face_decompositions.json`, extracted offline from
-     `signwriting-fonts`'s `SuttonSignWritingOneD.ttf` composite glyph table
-     via `python -m signwriting.utils.canonicalize.build_face_decompositions`.
+1. **Normalize co-located face markers.** Multi-feature faces are commonly
+   authored in two incompatible ways: stacking multiple full-head symbols on
+   the same face circle (e.g. `S30a00482x482S35000482x482`), or placing bare
+   feature overlays inside a blank `S2ff00` circle
+   (`S2ff00482x482S30a30488x488S35010495x507`). Before sorting, `canonicalize`
+   unifies both to a single form with **one full-head symbol plus bare feature
+   overlays for all remaining features at that head**:
+   - Group full-head symbols whose 36×36 face-circle anchors are within `±1 px`
+     (connected components, so grouping is permutation-invariant and
+     idempotent). Drop any redundant plain `S2ff00`, deduplicate identical
+     co-located heads, keep one deterministic host head — giving precedence to
+     structural/directional heads (`S2ff` non-blank, head rims `S300`, head
+     movement `S301-S306`, face direction `S307-S309`), then non-decomposable
+     feature heads (such as `S36a00` or `S33000`), else lowest symbol key — and
+     rewrite the remaining co-located decomposable feature heads to their bare
+     overlay at `(hx + dx, hy + dy)`.
+   - When a standalone `S2ff00` has bare feature marker(s) at their canonical
+     placement (`±1 px`), promote the lowest-key matching marker into its
+     full-head symbol and drop `S2ff00`; custom-shifted bare markers and
+     distinct-position multi-head sequences are left untouched.
+   - The decomposition table and face-circle offsets are stored in
+     `face_decompositions.json`, built offline from `signwriting-fonts`'s
+     `SuttonSignWritingOneD.ttf` composites and aligned to this package's
+     `SuttonSignWritingLine.ttf` via
+     `python -m signwriting.utils.canonicalize.build_face_decompositions`.
 
 2. **Order by category.** Each symbol belongs to one ISWA category, sorted in
    the order below. Within a category, symbols are written top-to-bottom, then
    left-to-right, then by symbol key - the last of those orders symbols stacked
-   on a single anchor point (e.g. eyes `S31400` and mouth `S33e00` both at
-   `482x482`), which position alone can't separate.
+   on a single anchor point (e.g. non-decomposable heads sharing a position),
+   which position alone can't separate.
 
    | Rank | Category                  | Base range                     |
    | ---- | ------------------------- | ------------------------------ |
-   | 0    | head / face direction     | `S2ff-S309` (with face circle) |
-   | 1    | face feature (full head)  | `S30a-S36c` (with face circle) |
-   | 2    | bare facial markers       | `S2ff-S36c` (no face circle)   |
-   | 3    | other                     | `S36d+`                        |
-   | 4    | hands                     | `S100-S204`                    |
-   | 5    | contact                   | `S205-S220`                    |
-   | 6    | movement                  | `S221-S2fe`                    |
+   | 0    | face circles              | `S2ff-S36c` (with face circle) |
+   | 1    | bare facial markers       | `S2ff-S36c` (no face circle)   |
+   | 2    | other                     | `S36d+`                        |
+   | 3    | hands                     | `S100-S204`                    |
+   | 4    | contact                   | `S205-S220`                    |
+   | 5    | movement                  | `S221-S2fe`                    |
 
    This order was derived empirically: across the `single_signs` corpus, for
    every pair of categories the dominant writing order is faces → other →
    hands → contact → movement (e.g. faces precede hands 69% of the time,
-   hands precede movement 78%).
+   hands precede movement 78%). Keeping face-circle symbols ahead of bare
+   facial markers ensures a head circle always precedes its bare overlays (even
+   arrows placed above the head) while preserving top-to-bottom reading order
+   across multi-head signs.
 
-2. **Keep an overlap only when its draw order is visible.** When two glyphs
+3. **Keep an overlap only when its draw order is visible.** When two glyphs
    share an inked pixel, one is drawn on top of the other - but that only
    affects the image if the two paint a shared pixel with *different* colors
    (e.g. a hand's opaque white fill covering a face's line). So each
-   overlapping pair is rendered both ways: if the images match, the order is
-   free and the pair sorts into canonical order; if they differ, the pair keeps
-   its input order. (Glyphs whose ink is disjoint trivially commute and are
-   never rendered.) These order-sensitive pairs become hard precedence
-   constraints, and the canonical order is produced by a topological sort that
-   honours them while otherwise following the category order above.
+   overlapping pair is checked with 1-bit line/fill masks: if swapping draw
+   order leaves the image unchanged, the pair sorts into canonical order; if it
+   differs, the pair keeps its input order. These order-sensitive pairs become
+   hard precedence constraints, and the canonical order is produced by a
+   topological sort that honours them while otherwise following the category
+   order above.
 
-3. **Center the sign.** The sign is translated so its center lands on
+4. **Center the sign.** The sign is translated so its center lands on
    (500, 500). The pivot is the face/trunk when present, and the full bounding
    box otherwise - a port of `@sutton-signwriting/font-ttf`'s `signNormalize`:
 
@@ -93,16 +97,17 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
    movements sit around it), matching how SignWriting anchors the body rather
    than centering the whole drawing as a blob.
 
-4. **Tighten the box.** The box's bottom-right corner is recomputed from the
+5. **Tighten the box.** The box's bottom-right corner is recomputed from the
    symbols' rendered sizes (the same calculation `signwriting_to_image`
    performs with `trust_box=False`, exposed as
    `signwriting.visualizer.visualize.signwriting_box`) and shifted by the
    centering offset. The box marker (`M`/`L`/`R`/`B`) is preserved.
 
-`canonicalize` is idempotent, and `render(canonicalize(sign))` is
-pixel-identical to `render(sign)` (cropped to its content): symbols are only
-reordered when swapping their draw order leaves the image unchanged, and
-centering is a uniform translation.
+`canonicalize` is idempotent. When no co-located face symbols are rewritten,
+`render(canonicalize(sign))` is pixel-identical to `render(sign)` (cropped to
+its content); when stacked full-head symbols or `S2ff00` + bare markers are
+unified, the single face circle plus font-aligned bare overlays preserve the
+rendered sign visually (eliminating redundant overlapping head circles).
 
 ## Caveats
 
@@ -110,8 +115,8 @@ centering is a uniform translation.
   (loaded via `signwriting.visualizer.visualize`).
 * Overlap and the both-ways render comparison use crisp 1-bit glyph masks.
   Antialiased rendering can blend glyph fringes that the 1-bit masks treat as
-  disjoint, so the render-equivalence guarantee holds for non-antialiased
-  rendering.
+  disjoint, so the strict pixel-identity guarantee for reorder-only signs holds
+  for non-antialiased rendering.
 * The centering *rule* matches signmaker's `signNormalize` exactly, but glyph
   sizes are measured with this package's renderer (`get_symbol_size`) rather
   than font-ttf's Chrome-canvas metrics, so centered coordinates can differ
