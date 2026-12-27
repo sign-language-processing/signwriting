@@ -18,7 +18,7 @@ Finally, the sign's box is recomputed to tightly fit the symbols (the same
 calculation ``signwriting_to_image`` performs when ``trust_box`` is off).
 """
 import re
-from typing import Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
@@ -56,6 +56,288 @@ _BITREV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 # (width, height, cat_rank, is_hcenter, is_vcenter, black_rows, white_rows, ink_rows, has_white)
 _SymbolInfo = Tuple[int, int, int, bool, bool, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], bool]
 _SYMBOL_CACHE: Dict[str, _SymbolInfo] = {}
+
+# (bare_symbol, dx, dy) inside a full-head face glyph, or None if not cleanly decomposable.
+_FaceDecomp = Optional[Tuple[str, int, int]]
+_FACE_DECOMP_CACHE: Dict[str, _FaceDecomp] = {}
+# Inverse lookup: bare_symbol -> (head_symbol, dx, dy), populated lazily for exact-placement promotion.
+_BARE_TO_HEAD_CACHE: Dict[str, Optional[Tuple[str, int, int]]] = {}
+_HEAD_MASK_DILATED: Optional[Tuple[int, ...]] = None
+
+_FACE_FEATURE_MIN, _FACE_FEATURE_MAX = 0x30a, 0x36c
+_HEAD_MIN_DIM = 34
+_HEAD_MAX_DIM = 40
+_PROMOTE_TOLERANCE_PX = 1
+
+
+def _get_dilated_head_mask() -> Tuple[int, ...]:
+    """1-bit row masks of S2ff00 dilated by 1 px in all directions (64 rows)
+    to cleanly subtract 36x36 / 36x35 facial-circle outlines from face glyphs."""
+    global _HEAD_MASK_DILATED  # pylint: disable=global-statement
+    if _HEAD_MASK_DILATED is not None:
+        return _HEAD_MASK_DILATED
+    _, h0, _, _, _, b0, _, _, _ = _get_symbol_info("S2ff00")
+    dil = [0] * 64
+    for y in range(h0):
+        row = b0[y]
+        if not row:
+            continue
+        expanded = row | (row << 1) | (row >> 1)
+        for oy in (-1, 0, 1):
+            ny = y + oy
+            if 0 <= ny < 64:
+                dil[ny] |= expanded
+    _HEAD_MASK_DILATED = tuple(dil)
+    return _HEAD_MASK_DILATED
+
+
+def _is_full_head_symbol(symbol: str) -> bool:
+    """True for full facial-circle glyphs (S2ffxx or S30a..S36c with >=34x34 box)."""
+    base = int(symbol[1:4], 16)
+    if base == 0x2ff:
+        return True
+    if not _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX:
+        return False
+    w, h, *_ = _get_symbol_info(symbol)
+    return w >= _HEAD_MIN_DIM and h >= _HEAD_MIN_DIM
+
+
+def _bare_fill_for_head(base_hex: str, fill: int, rot: str) -> Optional[int]:
+    """Return the bare-feature fill corresponding to a full-head ``fill`` (or None)."""
+    # Bilateral bases (brows, eyes, cheeks, ears) use fills 0/1/2 for full-head
+    # both/right/left and fills 3/4/5 for bare both/right/left; centered bases
+    # (mouths, nose, forehead, gaze) use fill 0 for full-head and fill 1 for bare.
+    w1, h1 = get_symbol_size(f"S{base_hex}1{rot}")
+    if w1 >= _HEAD_MIN_DIM and h1 >= _HEAD_MIN_DIM:
+        return fill + 3 if fill in (0, 1, 2) else None
+    return 1 if fill == 0 else None
+
+
+# pylint: disable=too-many-arguments,too-many-locals
+def _find_bare_offset(
+    black_rows: Tuple[int, ...], w: int, h: int, bare_rows: Tuple[int, ...], bw: int, bh: int
+) -> Optional[Tuple[int, int]]:
+    """Find the best-matching ``(dx, dy)`` offset of ``bare_rows`` inside the
+    head-circle-subtracted interior of ``black_rows``, or None if mismatch."""
+    head_dil = _get_dilated_head_mask()
+    interior = [black_rows[y] & ~head_dil[y] for y in range(h)]
+    int_sum = sum(r.bit_count() for r in interior)
+    bare_sum = sum(r.bit_count() for r in bare_rows)
+    if int_sum == 0 or bare_sum == 0:
+        return None
+
+    # Dilate interior by 1 px to absorb minor TrueType hinting shifts.
+    int_dil = [0] * h
+    for y in range(h):
+        r = interior[y]
+        if not r:
+            continue
+        exp = r | (r << 1) | (r >> 1)
+        if y > 0:
+            int_dil[y - 1] |= exp
+        int_dil[y] |= exp
+        if y + 1 < h:
+            int_dil[y + 1] |= exp
+
+    best_score = -1.0
+    best_dx = 0
+    best_dy = 0
+    box_mask = (1 << bw) - 1
+    for dy in range(h - bh + 1):
+        for dx in range(w - bw + 1):
+            hit_exact = 0
+            hit_near = 0
+            sub_int = 0
+            for by in range(bh):
+                br = bare_rows[by]
+                ir = (interior[dy + by] >> dx) & box_mask
+                dr = (int_dil[dy + by] >> dx) & box_mask
+                hit_exact += (br & ir).bit_count()
+                hit_near += (br & dr).bit_count()
+                sub_int += ir.bit_count()
+            score = 0.50 * (hit_near / bare_sum) + 0.35 * (sub_int / int_sum) + 0.15 * (hit_exact / bare_sum)
+            if score > best_score:
+                best_score = score
+                best_dx = dx
+                best_dy = dy
+
+    return (best_dx, best_dy) if best_score >= 0.72 else None
+
+
+def _decompose_face_symbol(symbol: str) -> _FaceDecomp:
+    """Map a full-head face feature (e.g. ``S30a00``, ``S35000``) to its
+    equivalent bare marker and pixel offset ``(bare_symbol, dx, dy)`` inside
+    the 36x36 head box, derived directly from the 1-bit font masks.
+
+    Returns ``None`` for blank/modified heads (``S2ffxx``), partial rims
+    (``S300xx``), or rim-modifying/oversized heads (e.g. ``S36a00``, ``S33000``)
+    that have no drop-in bare equivalent.
+    """
+    if symbol in _FACE_DECOMP_CACHE:
+        return _FACE_DECOMP_CACHE[symbol]
+
+    base_hex = symbol[1:4]
+    base = int(base_hex, 16)
+    fill = int(symbol[4], 16)
+    rot = symbol[5]
+    if not _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX:
+        _FACE_DECOMP_CACHE[symbol] = None
+        return None
+
+    w, h, _, _, _, black_rows, _, _, _ = _get_symbol_info(symbol)
+    if not (_HEAD_MIN_DIM <= w <= _HEAD_MAX_DIM and _HEAD_MIN_DIM <= h <= _HEAD_MAX_DIM):
+        _FACE_DECOMP_CACHE[symbol] = None
+        return None
+
+    bare_fill = _bare_fill_for_head(base_hex, fill, rot)
+    if bare_fill is None:
+        _FACE_DECOMP_CACHE[symbol] = None
+        return None
+
+    bare_sym = f"S{base_hex}{bare_fill}{rot}"
+    bw, bh = get_symbol_size(bare_sym)
+    is_smaller = 0 < bw <= w and 0 < bh <= h and not (bw >= _HEAD_MIN_DIM and bh >= _HEAD_MIN_DIM)
+    if not is_smaller:
+        _FACE_DECOMP_CACHE[symbol] = None
+        return None
+
+    _, _, _, _, _, bare_rows, _, _, _ = _get_symbol_info(bare_sym)
+    offset = _find_bare_offset(black_rows, w, h, bare_rows, bw, bh)
+    result: _FaceDecomp = (bare_sym, offset[0], offset[1]) if offset is not None else None
+    _FACE_DECOMP_CACHE[symbol] = result
+    return result
+
+
+def _bare_to_head_symbol(bare_sym: str) -> Optional[Tuple[str, int, int]]:
+    """Inverse of ``_decompose_face_symbol``: given a bare facial marker, return
+    ``(head_symbol, dx, dy)`` if it corresponds to a canonical full-head glyph."""
+    if bare_sym in _BARE_TO_HEAD_CACHE:
+        return _BARE_TO_HEAD_CACHE[bare_sym]
+
+    base_hex = bare_sym[1:4]
+    base = int(base_hex, 16)
+    fill = int(bare_sym[4], 16)
+    rot = bare_sym[5]
+    if not _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX:
+        _BARE_TO_HEAD_CACHE[bare_sym] = None
+        return None
+
+    bw, bh = get_symbol_size(bare_sym)
+    if bw <= 0 or bh <= 0 or (bw >= _HEAD_MIN_DIM and bh >= _HEAD_MIN_DIM):
+        _BARE_TO_HEAD_CACHE[bare_sym] = None
+        return None
+
+    w1, h1 = get_symbol_size(f"S{base_hex}1{rot}")
+    if w1 >= _HEAD_MIN_DIM and h1 >= _HEAD_MIN_DIM:
+        if fill not in (3, 4, 5):
+            _BARE_TO_HEAD_CACHE[bare_sym] = None
+            return None
+        head_fill = fill - 3
+    else:
+        if fill != 1:
+            _BARE_TO_HEAD_CACHE[bare_sym] = None
+            return None
+        head_fill = 0
+
+    head_sym = f"S{base_hex}{head_fill}{rot}"
+    decomp = _decompose_face_symbol(head_sym)
+    res: Optional[Tuple[str, int, int]] = (
+        (head_sym, decomp[1], decomp[2]) if (decomp and decomp[0] == bare_sym) else None
+    )
+    _BARE_TO_HEAD_CACHE[bare_sym] = res
+    return res
+
+
+def _apply_rewrites(
+    matches: List[Tuple[str, int, int]],
+    rewritten: Dict[int, Optional[Tuple[str, int, int]]],
+) -> List[Tuple[str, int, int]]:
+    out: List[Tuple[str, int, int]] = []
+    for idx, item in enumerate(matches):
+        if idx in rewritten:
+            rep = rewritten[idx]
+            if rep is not None:
+                out.append(rep)
+        else:
+            out.append(item)
+    return out
+
+
+# pylint: disable=too-many-locals
+def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
+    """Promote a plain blank ``S2ff00`` plus a bare marker at its exact
+    canonical placement into a single real full-head symbol."""
+    blank_heads = [i for i, (sym, _, _) in enumerate(matches) if sym == "S2ff00"]
+    if not blank_heads:
+        return matches
+
+    occupied = {(x, y) for sym, x, y in matches if sym != "S2ff00" and _is_full_head_symbol(sym)}
+    promoted: Dict[int, Optional[Tuple[str, int, int]]] = {}
+    used_bare = set()
+    for bi in blank_heads:
+        _, hx, hy = matches[bi]
+        if (hx, hy) in occupied:
+            continue
+        candidates = []
+        for j, (sym, bx, by) in enumerate(matches):
+            if j == bi or j in used_bare:
+                continue
+            inv = _bare_to_head_symbol(sym)
+            if inv is None:
+                continue
+            head_sym, dx, dy = inv
+            if abs((hx + dx) - bx) <= _PROMOTE_TOLERANCE_PX and abs((hy + dy) - by) <= _PROMOTE_TOLERANCE_PX:
+                candidates.append((head_sym, j))
+        if candidates:
+            candidates.sort()
+            best_head, best_j = candidates[0]
+            promoted[bi] = (best_head, hx, hy)
+            promoted[best_j] = None
+            used_bare.add(best_j)
+
+    return _apply_rewrites(matches, promoted) if promoted else matches
+
+
+# pylint: disable=too-many-locals,too-many-branches
+def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
+    """Normalize facial markers sharing the same head placement so each head
+    carries exactly one full-head ``fill=0`` symbol followed by bare markers."""
+    if len(matches) < 2:
+        return matches
+
+    head_groups: Dict[Tuple[int, int], List[int]] = {}
+    for idx, (sym, x, y) in enumerate(matches):
+        if _is_full_head_symbol(sym):
+            head_groups.setdefault((x, y), []).append(idx)
+
+    rewritten: Dict[int, Optional[Tuple[str, int, int]]] = {}
+    for (hx, hy), idxs in head_groups.items():
+        if len(idxs) < 2:
+            continue
+        non_blank = [i for i in idxs if matches[i][0] != "S2ff00"]
+        if not non_blank:
+            for i in idxs[1:]:
+                rewritten[i] = None
+            continue
+        for i in idxs:
+            if matches[i][0] == "S2ff00":
+                rewritten[i] = None
+        if len(non_blank) == 1:
+            continue
+
+        decomps = {i: _decompose_face_symbol(matches[i][0]) for i in non_blank}
+        host = min(non_blank, key=lambda i, d=decomps: (0 if d[i] is None else 1, matches[i][0]))
+        for i in non_blank:
+            if i == host:
+                continue
+            dec = decomps[i]
+            if dec is not None:
+                bare_sym, dx, dy = dec
+                rewritten[i] = (bare_sym, hx + dx, hy + dy)
+
+    if rewritten:
+        matches = _apply_rewrites(matches, rewritten)
+    return _promote_blank_heads(matches)
 
 
 def _bitmap_rows(image: Image.Image, width: int, height: int) -> Tuple[int, ...]:
@@ -209,8 +491,8 @@ def _format_clamped(box_symbol: str, box_x: int, box_y: int, items, offset_x: in
 # pylint: disable=too-many-locals,too-many-branches,too-many-statements,too-many-nested-blocks
 # pylint: disable=consider-using-min-builtin,consider-using-max-builtin
 def _canonicalize_sign(fsw: str) -> str:
-    matches = _SYMBOL_RE.findall(fsw)
-    if not matches:
+    raw_matches = _SYMBOL_RE.findall(fsw)
+    if not raw_matches:
         return fsw
 
     if len(fsw) >= 8 and fsw[0] in "MLRB" and fsw[4] == "x" and fsw[1:4].isdecimal() and fsw[5:8].isdecimal():
@@ -218,6 +500,8 @@ def _canonicalize_sign(fsw: str) -> str:
     else:
         box_match = _BOX_RE.search(fsw)
         box_symbol = box_match.group(1) if box_match is not None else "M"
+
+    matches = _normalize_colocated_faces([(sym, int(sx_s), int(sy_s)) for sym, sx_s, sy_s in raw_matches])
 
     cache_get = _SYMBOL_CACHE.get
     n = len(matches)
@@ -236,9 +520,7 @@ def _canonicalize_sign(fsw: str) -> str:
 
     items = []
     append_item = items.append
-    for sym, sx_s, sy_s in matches:
-        x = int(sx_s)
-        y = int(sy_s)
+    for sym, x, y in matches:
         info = cache_get(sym)
         if info is None:
             info = _load_symbol(sym)

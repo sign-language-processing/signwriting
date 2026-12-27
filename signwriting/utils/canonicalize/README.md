@@ -23,7 +23,25 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
 
 ## Algorithm
 
-1. **Order by category.** Each symbol belongs to one ISWA category, sorted in
+1. **Normalize co-located face markers.** Annotators write multi-feature faces
+   in two incompatible ways: stacking multiple full-head `fill=0` glyphs at the
+   same `(x, y)` (e.g. `S30a00482x482S35000482x482`), or placing bare feature
+   overlays inside a blank `S2ff00` circle
+   (`S2ff00482x482S30a30489x487S35010495x506`). Before sorting, `canonicalize`
+   unifies both to a single form with **one real `fill=0` face head plus bare
+   markers for all remaining features at that same head**:
+   - When multiple full-head symbols share the exact same `(x, y)`, drop any
+     redundant plain `S2ff00`, keep one deterministic host head (preferring any
+     non-decomposable head such as `S36a00` or rotated `S2ff03`, else lowest
+     symbol key), and rewrite the remaining co-located heads to their bare fill
+     (`fill=3/4/5` for bilateral brows/eyes/cheeks; `fill=1` for centered
+     mouths/nose/forehead/gaze) at the font-aligned `(x + dx, y + dy)` offset.
+   - When a plain `S2ff00` has bare feature marker(s) sitting at their exact
+     canonical placement (`±1 px`), promote the first matching marker into its
+     real `fill=0` head symbol and drop `S2ff00`; custom-shifted bare markers
+     and distinct-position multi-head snowmen are left untouched.
+
+2. **Order by category.** Each symbol belongs to one ISWA category, sorted in
    the order below. Within a category, symbols are written top-to-bottom, then
    left-to-right, then by symbol key - the last of those orders symbols stacked
    on a single anchor point (e.g. eyes `S31400` and mouth `S33e00` both at
