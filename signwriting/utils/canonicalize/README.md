@@ -43,6 +43,10 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
      canonical placement (`±1 px`), promote the first matching marker into its
      real `fill=0` head symbol and drop `S2ff00`; custom-shifted bare markers
      and distinct-position multi-head snowmen are left untouched.
+   - The full-head ↔ bare decomposition table and oversized head-circle offsets
+     are stored in `face_decompositions.json`, extracted offline from
+     `signwriting-fonts`'s `SuttonSignWritingOneD.ttf` composite glyph table
+     via `python -m signwriting.utils.canonicalize.build_face_decompositions`.
 
 2. **Order by category.** Each symbol belongs to one ISWA category, sorted in
    the order below. Within a category, symbols are written top-to-bottom, then

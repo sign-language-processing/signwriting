@@ -17,10 +17,12 @@ order-sensitive overlaps as hard precedence constraints layered on top.
 Finally, the sign's box is recomputed to tightly fit the symbols (the same
 calculation ``signwriting_to_image`` performs when ``trust_box`` is off).
 """
+import json
+from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
 from signwriting.formats.fsw_to_swu import key2id, symbol_fill, symbol_line
 from signwriting.types import SignSymbol
@@ -65,85 +67,38 @@ _BITREV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 _SymbolInfo = Tuple[int, int, int, bool, bool, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], bool]
 _SYMBOL_CACHE: Dict[str, _SymbolInfo] = {}
 
-# (bare_symbol, dx, dy) inside a full-head face glyph, or None if not cleanly decomposable.
+# Precomputed face composition table built from signwriting-fonts
+# (SuttonSignWritingOneD.ttf) via build_face_decompositions.py.
 _FaceDecomp = Optional[Tuple[str, int, int]]
-_FACE_DECOMP_CACHE: Dict[str, _FaceDecomp] = {}
-# Inverse lookup: bare_symbol -> (head_symbol, dx, dy), populated lazily for exact-placement promotion.
-_BARE_TO_HEAD_CACHE: Dict[str, Optional[Tuple[str, int, int]]] = {}
-# (hdx, hdy) offset of the 36x36 head circle inside a face glyph, or None if no face circle.
-_HEAD_CIRCLE_CACHE: Dict[str, Optional[Tuple[int, int]]] = {}
-_HEAD_GRAY: Optional[Tuple[int, int, bytes, bytes]] = None
+_FACE_DATA = json.loads(Path(__file__).with_name("face_decompositions.json").read_text(encoding="utf-8"))
+_FACE_DECOMPOSITIONS: Dict[str, Tuple[str, int, int]] = {
+    sym: (bare, int(dx), int(dy)) for sym, (bare, dx, dy) in _FACE_DATA["decompositions"].items()
+}
+_OVERSIZED_HEAD_CIRCLES: Dict[str, Tuple[int, int]] = {
+    sym: (int(dx), int(dy)) for sym, (dx, dy) in _FACE_DATA["head_circles"].items()
+}
+_BARE_TO_HEADS: Dict[str, List[Tuple[str, int, int]]] = {}
+for _head_sym, (_bare_sym, _dx, _dy) in sorted(_FACE_DECOMPOSITIONS.items()):
+    _BARE_TO_HEADS.setdefault(_bare_sym, []).append((_head_sym, _dx, _dy))
 
 _FACE_FEATURE_MIN, _FACE_FEATURE_MAX = 0x30a, 0x36c
 _HEAD_MIN_DIM = 34
 _HEAD_MAX_DIM = 40
 _PROMOTE_TOLERANCE_PX = 1
-_MAX_DECOMP_MAE = 12.0
 
 
-def _render_line_gray(symbol: str) -> Tuple[int, int, Image.Image]:
-    """Render a symbol's antialiased line glyph in grayscale ``L`` mode."""
-    width, height = get_symbol_size(symbol)
-    img = Image.new("L", (width, height), 0)
-    ImageDraw.Draw(img).text((0, 0), symbol_line(key2id(symbol)), fill=255, font=get_font("SuttonSignWritingLine"))
-    return width, height, img
-
-
-def _get_head_gray() -> Tuple[int, int, bytes, bytes]:
-    """Cached ``(w, h, raw_bytes, dilated_bytes)`` of ``S2ff00`` in grayscale ``L`` mode."""
-    global _HEAD_GRAY  # pylint: disable=global-statement
-    if _HEAD_GRAY is not None:
-        return _HEAD_GRAY
-    w, h, img = _render_line_gray("S2ff00")
-    dil = img.filter(ImageFilter.MaxFilter(3))
-    _HEAD_GRAY = (w, h, img.tobytes(), dil.tobytes())
-    return _HEAD_GRAY
-
-
-def _head_circle_offset(symbol: str) -> Optional[Tuple[int, int]]:  # pylint: disable=too-many-locals
+def _head_circle_offset(symbol: str) -> Optional[Tuple[int, int]]:
     """Return ``(hdx, hdy)`` of the 36x36 face circle inside ``symbol``, or
     ``None`` when ``symbol`` is not a face-circle glyph."""
-    if symbol in _HEAD_CIRCLE_CACHE:
-        return _HEAD_CIRCLE_CACHE[symbol]
-
     base = int(symbol[1:4], 16)
     if not _FACE_MIN <= base <= _FACE_MAX:
-        _HEAD_CIRCLE_CACHE[symbol] = None
         return None
-
+    if symbol in _OVERSIZED_HEAD_CIRCLES:
+        return _OVERSIZED_HEAD_CIRCLES[symbol]
     w, h = get_symbol_size(symbol)
-    if w < _HEAD_MIN_DIM or h < _HEAD_MIN_DIM:
-        _HEAD_CIRCLE_CACHE[symbol] = None
-        return None
-    if w <= _HEAD_MAX_DIM and h <= _HEAD_MAX_DIM:
-        _HEAD_CIRCLE_CACHE[symbol] = (0, 0)
+    if _HEAD_MIN_DIM <= w <= _HEAD_MAX_DIM and _HEAD_MIN_DIM <= h <= _HEAD_MAX_DIM:
         return (0, 0)
-
-    # Oversized head glyph (e.g. S301-S309 head movement / face direction with
-    # arrow above the circle, S2ff2x, S36a00): locate the 36x36 circle inside it.
-    _, _, full_img = _render_line_gray(symbol)
-    dil_bytes = full_img.filter(ImageFilter.MaxFilter(3)).tobytes()
-    hw, hh, head_bytes, _ = _get_head_gray()
-    head_pts = [(x, y) for y in range(hh) for x in range(hw) if head_bytes[y * hw + x] >= 56]
-    if not head_pts:
-        _HEAD_CIRCLE_CACHE[symbol] = None
-        return None
-    best_rec = 0.0
-    best_off = (0, 0)
-    for dy in range(max(1, h - hh + 1)):
-        for dx in range(max(1, w - hw + 1)):
-            hits = sum(
-                1
-                for hx, hy in head_pts
-                if dx + hx < w and dy + hy < h and dil_bytes[(dy + hy) * w + (dx + hx)] >= 56
-            )
-            rec = hits / len(head_pts)
-            if rec > best_rec:
-                best_rec = rec
-                best_off = (dx, dy)
-    res: Optional[Tuple[int, int]] = best_off if best_rec >= 0.75 else None
-    _HEAD_CIRCLE_CACHE[symbol] = res
-    return res
+    return None
 
 
 def _is_full_head_symbol(symbol: str) -> bool:
@@ -164,186 +119,9 @@ def _host_priority(symbol: str, is_decomposable: bool) -> Tuple[int, str]:
     return (2, symbol)
 
 
-def _bare_fill_for_head(base_hex: str, fill: int, rot: str) -> Optional[int]:
-    """Return the bare-feature fill corresponding to a full-head ``fill`` (or None)."""
-    # Bilateral bases (brows, eyes, cheeks, ears) use fills 0/1/2 for full-head
-    # both/right/left and fills 3/4/5 for bare both/right/left; centered bases
-    # (mouths, nose, forehead, gaze) use fill 0 for full-head and fill 1 for bare.
-    w1, h1 = get_symbol_size(f"S{base_hex}1{rot}")
-    if w1 >= _HEAD_MIN_DIM and h1 >= _HEAD_MIN_DIM:
-        return fill + 3 if fill in (0, 1, 2) else None
-    return 1 if fill == 0 else None
-
-
-# pylint: disable=too-many-arguments,too-many-locals
-def _verify_decomp_visual(
-    full_img: Image.Image,
-    full_bytes: bytes,
-    bare_bytes: bytes,
-    bw: int,
-    bh: int,
-    dx: int,
-    dy: int,
-) -> bool:
-    """True when ``S2ff00 + bare`` at ``(dx, dy)`` preserves both pixel MAE
-    and bidirectional 1-px-tolerant ink coverage against ``full_img``."""
-    w, h = full_img.size
-    hw, hh, head_bytes, _ = _get_head_gray()
-    composed_bytes = bytearray(w * h)
-    diff_sum = 0
-    for y in range(h):
-        row_off = y * w
-        h_off = y * hw
-        by = y - dy
-        for x in range(w):
-            hv = head_bytes[h_off + x] if (x < hw and y < hh) else 0
-            bx = x - dx
-            bv = bare_bytes[by * bw + bx] if (0 <= bx < bw and 0 <= by < bh) else 0
-            composed = hv if hv > bv else bv
-            composed_bytes[row_off + x] = composed
-            diff_sum += abs(composed - full_bytes[row_off + x])
-    if diff_sum / (w * h) > _MAX_DECOMP_MAE:
-        return False
-    full_dil = full_img.filter(ImageFilter.MaxFilter(3)).tobytes()
-    comp_dil = Image.frombytes("L", (w, h), bytes(composed_bytes)).filter(ImageFilter.MaxFilter(3)).tobytes()
-    full_ink = sum(1 for v in full_bytes if v >= 56)
-    comp_ink = sum(1 for v in composed_bytes if v >= 56)
-    if full_ink == 0 or comp_ink == 0:
-        return False
-    full_hit = sum(1 for v, d in zip(full_bytes, comp_dil) if v >= 56 and d >= 56)
-    comp_hit = sum(1 for v, d in zip(composed_bytes, full_dil) if v >= 56 and d >= 56)
-    return full_hit / full_ink >= 0.96 and comp_hit / comp_ink >= 0.96
-
-
-# pylint: disable=too-many-locals
-def _find_bare_offset(symbol: str, bare_sym: str) -> Optional[Tuple[int, int]]:
-    """Find the visually exact ``(dx, dy)`` offset of ``bare_sym`` inside
-    ``symbol`` using antialiased grayscale glyphs, returning ``None`` if
-    substituting ``S2ff00 + bare_sym`` would alter the rendered visual."""
-    w, h, full_img = _render_line_gray(symbol)
-    bw, bh, bare_img = _render_line_gray(bare_sym)
-    hw, hh, _, head_dil = _get_head_gray()
-    full_bytes = full_img.tobytes()
-    bare_bytes = bare_img.tobytes()
-
-    interior = bytearray(w * h)
-    int_sum = 0
-    for y in range(h):
-        row_off = y * w
-        h_off = y * hw
-        for x in range(w):
-            hv = head_dil[h_off + x] if (x < hw and y < hh) else 0
-            iv = full_bytes[row_off + x] if hv < 32 else 0
-            interior[row_off + x] = iv
-            int_sum += iv
-    if int_sum == 0 or sum(bare_bytes) == 0:
-        return None
-
-    best_l1 = 1 << 60
-    best_dx = 0
-    best_dy = 0
-    for dy in range(h - bh + 1):
-        for dx in range(w - bw + 1):
-            delta = 0
-            for by in range(bh):
-                i_off = (dy + by) * w + dx
-                b_off = by * bw
-                for bx in range(bw):
-                    iv = interior[i_off + bx]
-                    bv = bare_bytes[b_off + bx]
-                    delta += abs(iv - bv) - iv
-            l1 = int_sum + delta
-            if l1 < best_l1:
-                best_l1 = l1
-                best_dx = dx
-                best_dy = dy
-
-    if not _verify_decomp_visual(full_img, full_bytes, bare_bytes, bw, bh, best_dx, best_dy):
-        return None
-    return (best_dx, best_dy)
-
-
 def _decompose_face_symbol(symbol: str) -> _FaceDecomp:
-    """Map a full-head face feature (e.g. ``S30a00``, ``S35000``) to its
-    equivalent bare marker and pixel offset ``(bare_symbol, dx, dy)`` inside
-    the 36x36 head box, derived directly from the 1-bit font masks.
-
-    Returns ``None`` for blank/modified heads (``S2ffxx``), partial rims
-    (``S300xx``), or rim-modifying/oversized heads (e.g. ``S36a00``, ``S33000``)
-    that have no drop-in bare equivalent.
-    """
-    if symbol in _FACE_DECOMP_CACHE:
-        return _FACE_DECOMP_CACHE[symbol]
-
-    base_hex = symbol[1:4]
-    base = int(base_hex, 16)
-    fill = int(symbol[4], 16)
-    rot = symbol[5]
-    if not _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX:
-        _FACE_DECOMP_CACHE[symbol] = None
-        return None
-
-    w, h = get_symbol_size(symbol)
-    if not (_HEAD_MIN_DIM <= w <= _HEAD_MAX_DIM and _HEAD_MIN_DIM <= h <= _HEAD_MAX_DIM):
-        _FACE_DECOMP_CACHE[symbol] = None
-        return None
-
-    bare_fill = _bare_fill_for_head(base_hex, fill, rot)
-    if bare_fill is None:
-        _FACE_DECOMP_CACHE[symbol] = None
-        return None
-
-    bare_sym = f"S{base_hex}{bare_fill}{rot}"
-    bw, bh = get_symbol_size(bare_sym)
-    is_smaller = 0 < bw <= w and 0 < bh <= h and not (bw >= _HEAD_MIN_DIM and bh >= _HEAD_MIN_DIM)
-    if not is_smaller:
-        _FACE_DECOMP_CACHE[symbol] = None
-        return None
-
-    offset = _find_bare_offset(symbol, bare_sym)
-    result: _FaceDecomp = (bare_sym, offset[0], offset[1]) if offset is not None else None
-    _FACE_DECOMP_CACHE[symbol] = result
-    return result
-
-
-def _bare_to_head_symbol(bare_sym: str) -> Optional[Tuple[str, int, int]]:
-    """Inverse of ``_decompose_face_symbol``: given a bare facial marker, return
-    ``(head_symbol, dx, dy)`` if it corresponds to a canonical full-head glyph."""
-    if bare_sym in _BARE_TO_HEAD_CACHE:
-        return _BARE_TO_HEAD_CACHE[bare_sym]
-
-    base_hex = bare_sym[1:4]
-    base = int(base_hex, 16)
-    fill = int(bare_sym[4], 16)
-    rot = bare_sym[5]
-    if not _FACE_FEATURE_MIN <= base <= _FACE_FEATURE_MAX:
-        _BARE_TO_HEAD_CACHE[bare_sym] = None
-        return None
-
-    bw, bh = get_symbol_size(bare_sym)
-    if bw <= 0 or bh <= 0 or (bw >= _HEAD_MIN_DIM and bh >= _HEAD_MIN_DIM):
-        _BARE_TO_HEAD_CACHE[bare_sym] = None
-        return None
-
-    w1, h1 = get_symbol_size(f"S{base_hex}1{rot}")
-    if w1 >= _HEAD_MIN_DIM and h1 >= _HEAD_MIN_DIM:
-        if fill not in (3, 4, 5):
-            _BARE_TO_HEAD_CACHE[bare_sym] = None
-            return None
-        head_fill = fill - 3
-    else:
-        if fill != 1:
-            _BARE_TO_HEAD_CACHE[bare_sym] = None
-            return None
-        head_fill = 0
-
-    head_sym = f"S{base_hex}{head_fill}{rot}"
-    decomp = _decompose_face_symbol(head_sym)
-    res: Optional[Tuple[str, int, int]] = (
-        (head_sym, decomp[1], decomp[2]) if (decomp and decomp[0] == bare_sym) else None
-    )
-    _BARE_TO_HEAD_CACHE[bare_sym] = res
-    return res
+    """Look up ``(bare_symbol, dx, dy)`` for a full-head face feature symbol."""
+    return _FACE_DECOMPOSITIONS.get(symbol)
 
 
 def _apply_rewrites(
@@ -385,12 +163,10 @@ def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str,
         for j, (sym, bx, by) in enumerate(matches):
             if j == bi or j in used_bare:
                 continue
-            inv = _bare_to_head_symbol(sym)
-            if inv is None:
-                continue
-            head_sym, dx, dy = inv
-            if abs((hx + dx) - bx) <= _PROMOTE_TOLERANCE_PX and abs((hy + dy) - by) <= _PROMOTE_TOLERANCE_PX:
-                candidates.append((head_sym, j))
+            for head_sym, dx, dy in _BARE_TO_HEADS.get(sym, ()):
+                if abs((hx + dx) - bx) <= _PROMOTE_TOLERANCE_PX and abs((hy + dy) - by) <= _PROMOTE_TOLERANCE_PX:
+                    candidates.append((head_sym, j))
+                    break
         if candidates:
             candidates.sort()
             best_head, best_j = candidates[0]

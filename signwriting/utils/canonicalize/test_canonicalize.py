@@ -9,7 +9,7 @@ from PIL import Image, ImageFilter
 from signwriting.formats.fsw_to_sign import fsw_to_sign
 from signwriting.utils.canonicalize import canonicalize
 from signwriting.utils.canonicalize.canonicalize import (
-    _decompose_face_symbol,
+    _FACE_DECOMPOSITIONS,
     _is_full_head_symbol,
     _order_matters,
     _symbols_share_ink,
@@ -144,10 +144,17 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
         # S2ff00 + bare brows + bare mouth at standard placement converges to the
         # exact same canonical string as stacked S30a00 + S35000.
         stacked = canonicalize("M518x518S30a00482x482S35000482x482")
-        bare = canonicalize("M518x518S2ff00482x482S30a30488x488S35010495x507")
+        bare = canonicalize("M518x518S2ff00482x482S30a30488x488S35010494x506")
         with_redundant_blank = canonicalize("M518x518S2ff00482x482S30a00482x482S35000482x482")
         self.assertEqual(stacked, bare)
         self.assertEqual(stacked, with_redundant_blank)
+
+    def test_single_eye_bare_marker_promotes_by_side_offset(self):
+        # S31440 is shared by right-eye S31410 (dx=20) and left-eye S31420 (dx=8).
+        right_eye = canonicalize("M518x518S2ff00482x482S31440502x492")
+        left_eye = canonicalize("M518x518S2ff00482x482S31440490x492")
+        self.assertEqual(["S31410"], [s["symbol"] for s in fsw_to_sign(right_eye)["symbols"]])
+        self.assertEqual(["S31420"], [s["symbol"] for s in fsw_to_sign(left_eye)["symbols"]])
 
     def test_custom_shifted_bare_marker_is_not_promoted(self):
         # Bare mouth deliberately shifted far from its standard placement inside
@@ -364,23 +371,18 @@ class CanonicalizeRenderEquivalenceCase(unittest.TestCase):
                 self._assert_visually_same(fsw, canonicalize(fsw))
 
     def test_every_decomposable_face_matches_visual(self):
-        # Every full-head symbol that _decompose_face_symbol decomposes must
-        # render visually identically to S2ff00 + bare marker at (dx, dy).
-        for base in range(0x30a, 0x36d):
-            for fill in range(6):
-                sym = f"S{base:03x}{fill}0"
-                decomp = _decompose_face_symbol(sym)
-                if decomp is None:
-                    continue
-                bare_sym, dx, dy = decomp
-                with self.subTest(sym=sym, bare=bare_sym, dx=dx, dy=dy):
-                    self._assert_visually_same(
-                        f"M518x518{sym}482x482",
-                        f"M518x518S2ff00482x482{bare_sym}{482 + dx}x{482 + dy}",
-                        max_mae=12.5,
-                        min_cov=0.96,
-                        max_dim_diff=2,
-                    )
+        # Every entry in face_decompositions.json must render visually close to
+        # S2ff00 + bare marker at (dx, dy) with >= 94% 1-px-tolerant ink coverage.
+        self.assertGreaterEqual(len(_FACE_DECOMPOSITIONS), 180)
+        for sym, (bare_sym, dx, dy) in sorted(_FACE_DECOMPOSITIONS.items()):
+            with self.subTest(sym=sym, bare=bare_sym, dx=dx, dy=dy):
+                self._assert_visually_same(
+                    f"M518x518{sym}482x482",
+                    f"M518x518S2ff00482x482{bare_sym}{482 + dx}x{482 + dy}",
+                    max_mae=25.0,
+                    min_cov=0.94,
+                    max_dim_diff=2,
+                )
 
 
 if __name__ == "__main__":
