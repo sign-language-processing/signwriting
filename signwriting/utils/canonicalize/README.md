@@ -56,22 +56,22 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
    on a single anchor point (e.g. non-decomposable heads sharing a position),
    which position alone can't separate.
 
-   | Rank | Category                  | Base range                     |
-   | ---- | ------------------------- | ------------------------------ |
-   | 0    | face circles              | `S2ff-S36c` (with face circle) |
-   | 1    | bare facial markers       | `S2ff-S36c` (no face circle)   |
-   | 2    | other                     | `S36d+`                        |
-   | 3    | hands                     | `S100-S204`                    |
-   | 4    | contact                   | `S205-S220`                    |
-   | 5    | movement                  | `S221-S2fe`                    |
+   | Rank | Category | Base range  |
+   | ---- | -------- | ----------- |
+   | 0    | faces    | `S2ff-S36c` |
+   | 1    | other    | `S36d+`     |
+   | 2    | hands    | `S100-S204` |
+   | 3    | contact  | `S205-S220` |
+   | 4    | movement | `S221-S2fe` |
 
    This order was derived empirically: across the `single_signs` corpus, for
    every pair of categories the dominant writing order is faces → other →
    hands → contact → movement (e.g. faces precede hands 69% of the time,
-   hands precede movement 78%). Keeping face-circle symbols ahead of bare
-   facial markers ensures a head circle always precedes its bare overlays (even
-   arrows placed above the head) while preserving top-to-bottom reading order
-   across multi-head signs.
+   hands precede movement 78%). Within faces, bare facial markers are grouped
+   with their nearest head (ordered by face-circle anchor, top-to-bottom then
+   left-to-right), with each head's circle written before its own bare markers
+   (even arrows placed above the head) so multi-head signs finish one head
+   completely before moving to the next.
 
 3. **Keep an overlap only when its draw order is visible.** When two glyphs
    share an inked pixel, one is drawn on top of the other - but that only

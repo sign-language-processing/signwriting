@@ -95,9 +95,9 @@ class CanonicalizeOverlapCase(unittest.TestCase):
 
 
 class CanonicalizeCategoryOrderCase(unittest.TestCase):
-    """Non-overlapping symbols sort by category (face circles, bare facial
-    markers, other, hands, contact, movement), then top-to-bottom,
-    left-to-right, then by symbol key."""
+    """Non-overlapping symbols sort by category (faces, other, hands, contact,
+    movement), then top-to-bottom, left-to-right, then by symbol key (with
+    face symbols grouped per head)."""
 
     def test_category_order(self):
         # One symbol per category, placed far apart so none overlap. Input is
@@ -161,6 +161,49 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
         out = canonicalize("M518x518S2ff00482x482S35010494x492")
         syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
         self.assertEqual(["S2ff00", "S35010"], syms)
+
+    def test_multi_head_finishes_each_head_before_next(self):
+        # Vertical snowman: each head's circle and its own bare markers finish
+        # before the next head begins, in strict top-to-bottom order.
+        snowman = (
+            "M535x621S30d30487x453S33b00482x447S31930489x461"
+            "S34710493x506S30004482x482S30d30487x488"
+            "S31630490x533S34700482x517S30d30487x523"
+        )
+        out = canonicalize(snowman)
+        syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
+        self.assertEqual(
+            ["S33b00", "S30d30", "S31930", "S30004", "S30d30", "S34710", "S34700", "S30d30", "S31630"],
+            syms,
+        )
+        self.assertEqual(out, canonicalize(out))
+
+        # Horizontal heads with bare arrows above each head and an oversized
+        # directional head on the right: left head finishes first (circle + its
+        # top arrow / bare features), then right head (circle + its bare features).
+        horiz = "M550x550S30154509x478S33b00496x488S30250482x478S34a00469x488"
+        out_h = canonicalize(horiz)
+        self.assertEqual(
+            ["S34a00", "S30250", "S33b00", "S30154"],
+            [s["symbol"] for s in fsw_to_sign(out_h)["symbols"]],
+        )
+
+        # Horizontal heads where only the right head has a top movement arrow:
+        # grouping by circle anchor (cy=482 for both) preserves left-to-right order.
+        horiz_arrow = "M550x550S30100500x471S30d00500x482S34000464x482S30a00464x482"
+        out_a = canonicalize(horiz_arrow)
+        self.assertEqual(
+            ["S30a00", "S34010", "S30100", "S30d30"],
+            [s["symbol"] for s in fsw_to_sign(out_a)["symbols"]],
+        )
+
+        # Open-top sequential chin continuation (S2ff10) keeps its own mouth after it.
+        chin = "M527x633S34d10498x518S2ff10482x500S34410496x493S2ff00482x472"
+        out_c = canonicalize(chin)
+        self.assertEqual(
+            ["S34400", "S2ff10", "S34d10"],
+            [s["symbol"] for s in fsw_to_sign(out_c)["symbols"]],
+        )
 
     def test_multi_head_snowman_preserves_every_head_and_vertical_order(self):
         # Sequential mouthing heads at distinct (x, y) stay separate heads and

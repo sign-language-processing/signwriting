@@ -3,9 +3,11 @@
 Before sorting, co-located facial markers sharing the same face circle are
 unified into one full-head symbol plus bare feature overlays (and a standalone
 blank ``S2ff00`` with a bare feature at its canonical placement is promoted to
-that full-head symbol). Symbols are then sorted by ISWA category (face circles,
-bare facial markers, other, hands, contact, movement), then top-to-bottom,
-left-to-right, and finally by symbol key within a category.
+that full-head symbol). Symbols are then sorted by ISWA category (faces, other,
+hands, contact, movement), then top-to-bottom, left-to-right, and finally by
+symbol key within a category. Within faces, symbols are grouped per head (by
+face-circle anchor) so each head's circle and all of its bare feature markers
+finish before the next head begins.
 
 The one wrinkle is overlapping glyphs. When two symbols' inked pixels
 overlap, one is drawn on top of the other - but that only matters if the
@@ -73,17 +75,16 @@ def _is_full_head_symbol(symbol: str) -> bool:
     return symbol in _HEAD_CIRCLE_OFFSET
 
 
-def _category_rank(base: int, has_circle: bool = False) -> int:
-    if _FACE_MIN <= base <= _FACE_MAX:
-        # Face-circle heads (and open-top S2ff1x sequential heads) precede bare facial markers.
-        return 0 if (has_circle or base == _FACE_MIN) else 1
+def _category_rank(base: int) -> int:
+    if _FACE_MIN <= base <= _FACE_MAX:  # faces
+        return 0
     if base >= 0x36d:  # other: trunk, limbs, location, punctuation
-        return 2
+        return 1
     if base <= 0x204:  # hands
-        return 3
+        return 2
     if base <= 0x220:  # contact
-        return 4
-    return 5  # movement (0x221-0x2fe)
+        return 3
+    return 4  # movement (0x221-0x2fe)
 
 
 def _host_priority(symbol: str) -> Tuple[int, str]:
@@ -138,14 +139,12 @@ def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str,
     return _apply_rewrites(matches, promoted) if promoted else matches
 
 
-def _head_components(
-    heads: List[Tuple[int, str, int, int, int, int]],
-) -> List[List[Tuple[int, str, int, int, int, int]]]:
-    """Group full-head symbols into connected components under +/-1 px circle
-    anchor distance so grouping is permutation-invariant and idempotent."""
-    m = len(heads)
+def _anchor_components(nodes, x_idx: int, y_idx: int, min_size: int = 1):
+    """Group positioned tuples into connected components under +/-1 px
+    Chebyshev distance so grouping is permutation-invariant and idempotent."""
+    m = len(nodes)
     visited = [False] * m
-    components: List[List[Tuple[int, str, int, int, int, int]]] = []
+    components = []
     for start in range(m):
         if visited[start]:
             continue
@@ -154,13 +153,13 @@ def _head_components(
         visited[start] = True
         while stack:
             u = stack.pop()
-            comp.append(heads[u])
-            ux, uy = heads[u][4], heads[u][5]
+            comp.append(nodes[u])
+            ux, uy = nodes[u][x_idx], nodes[u][y_idx]
             for v in range(m):
-                if not visited[v] and abs(ux - heads[v][4]) <= 1 and abs(uy - heads[v][5]) <= 1:
+                if not visited[v] and abs(ux - nodes[v][x_idx]) <= 1 and abs(uy - nodes[v][y_idx]) <= 1:
                     visited[v] = True
                     stack.append(v)
-        if len(comp) >= 2:
+        if len(comp) >= min_size:
             components.append(comp)
     return components
 
@@ -219,7 +218,7 @@ def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tupl
 
     rewritten: Dict[int, Optional[Tuple[str, int, int]]] = {}
     if len(heads) >= 2:
-        for comp in _head_components(heads):
+        for comp in _anchor_components(heads, 4, 5, min_size=2):
             _rewrite_head_group(comp, rewritten)
 
     if rewritten:
@@ -238,12 +237,66 @@ def _bitmap_rows(image: Image.Image, width: int, height: int) -> Tuple[int, ...]
     )
 
 
+def _nearest_head_anchor(anchors: List[Tuple[int, int, int, int]], b2x: int, b2y: int) -> Tuple[int, int]:
+    """Return ``(cy, cx)`` of the head anchor whose center is closest to ``(b2x, b2y)``."""
+    best = min(anchors, key=lambda a: ((b2x - a[2]) ** 2 + (b2y - a[3]) ** 2, a[0], a[1]))
+    return best[0], best[1]
+
+
+def _collect_head_anchors(
+    items,
+) -> Tuple[List[Tuple[int, int, int, int]], Dict[int, Tuple[int, int, int]]]:
+    """Extract canonical face-circle anchors (merging co-located non-decomposable
+    heads within +/-1 px) and map each head item index to ``(cy, cx, sub_rank)``."""
+    raw_heads = []
+    for idx, item in enumerate(items):
+        if item[0] != 0:
+            continue
+        sym, x, y = item[3], item[2], item[1]
+        off = _HEAD_CIRCLE_OFFSET.get(sym)
+        if off is not None:
+            raw_heads.append((idx, y + off[1], x + off[0], 2 * (x + off[0]) + 36, 2 * (y + off[1]) + 36))
+        elif sym.startswith("S2ff"):  # open-top S2ff1x sequential heads
+            raw_heads.append((idx, y, x, 2 * x + item[6][0], 2 * y + item[6][1]))
+
+    anchors: List[Tuple[int, int, int, int]] = []
+    idx_to_group: Dict[int, Tuple[int, int, int]] = {}
+    for comp in _anchor_components(raw_heads, 2, 1):
+        rep = min(comp, key=lambda h: (h[1], h[2]))
+        anchors.append((rep[1], rep[2], rep[3], rep[4]))
+        for h in comp:
+            sub = 0 if int(items[h[0]][3][1:4], 16) <= _HEAD_SHAPE_MAX else 1
+            idx_to_group[h[0]] = (rep[1], rep[2], sub)
+    return anchors, idx_to_group
+
+
+def _face_sort_keys(items):
+    """Build per-item sort keys that group bare facial markers with their
+    nearest head so each head finishes (circle first, then its bare markers)
+    before the next head begins."""
+    anchors, idx_to_group = _collect_head_anchors(items)
+    if not anchors:
+        return None
+
+    keys = []
+    for idx, (cat, y, x, sym, _, _, info) in enumerate(items):
+        if cat == 0:
+            grp = idx_to_group.get(idx)
+            if grp is None:
+                gy, gx = _nearest_head_anchor(anchors, 2 * x + info[0], 2 * y + info[1])
+                grp = (gy, gx, 2)
+            keys.append((0, grp[0], grp[1], grp[2], y, x, sym))
+        else:
+            keys.append((cat, y, x, 0, y, x, sym))
+    return keys
+
+
 def _load_symbol(symbol: str) -> _SymbolInfo:
     """Compute and cache dimensions, category metadata, and 1-bit row-packed
     masks for a symbol rendered at the origin."""
     width, height = get_symbol_size(symbol)
     base = int(symbol[1:4], 16)
-    cat_rank = _category_rank(base, _is_full_head_symbol(symbol))
+    cat_rank = _category_rank(base)
     is_hcenter = _HCENTER_MIN <= base <= _HCENTER_MAX
     is_vcenter = _VCENTER_MIN <= base <= _VCENTER_MAX
 
@@ -340,9 +393,12 @@ def _order_matters(a: SignSymbol, b: SignSymbol) -> bool:
     return _glyphs_order_matters(ax, ay, _get_symbol_info(a["symbol"]), bx, by, _get_symbol_info(b["symbol"]))
 
 
-def _toposort_items(items, successors, indegree):
+def _toposort_items(items, successors, indegree, sort_keys=None):
     n = len(items)
-    keys = [(items[i][0], items[i][1], items[i][2], items[i][3], i) for i in range(n)]
+    if sort_keys is None:
+        keys = [(items[i][0], items[i][1], items[i][2], items[i][3], i) for i in range(n)]
+    else:
+        keys = [(*sort_keys[i], i) for i in range(n)]
     placed = [False] * n
     ordered = []
     for _ in range(n):
@@ -403,6 +459,7 @@ def _canonicalize_sign(fsw: str) -> str:
     face_right = -1
     body_top = 10000
     body_bottom = -1
+    face_count = 0
     any_white = False
 
     items = []
@@ -422,6 +479,7 @@ def _canonicalize_sign(fsw: str) -> str:
         if b > bottom:
             bottom = b
         if info[3]:  # face (horizontal center pivot)
+            face_count += 1
             if x < face_left:
                 face_left = x
             if r > face_right:
@@ -455,10 +513,14 @@ def _canonicalize_sign(fsw: str) -> str:
                             successors[i].append(j)
                             indegree[j] += 1
 
+        face_keys = _face_sort_keys(items) if face_count >= 2 else None
         if successors is None:
-            items.sort()
+            if face_keys is None:
+                items.sort()
+            else:
+                items = [items[i] for i in sorted(range(n), key=face_keys.__getitem__)]
         else:
-            items = _toposort_items(items, successors, indegree)
+            items = _toposort_items(items, successors, indegree, face_keys)
 
     if face_right >= 0:
         cx_left, cx_right = face_left, face_right
@@ -493,10 +555,11 @@ def canonicalize(fsw: str) -> str:
     Co-located face markers sharing a circle are unified into one full-head
     symbol plus bare feature overlays (and a standalone ``S2ff00`` with a bare
     marker at its canonical offset is promoted to that full-head symbol).
-    Symbols are then ordered by category (face circles, bare facial markers,
-    other, hands, contact, movement) and within a category top-to-bottom,
-    left-to-right, then by symbol key; overlapping symbols whose draw order is
-    visible keep their original relative order. Each sign is centered on
+    Symbols are then ordered by category (faces, other, hands, contact,
+    movement) and within a category top-to-bottom, left-to-right, then by
+    symbol key — with face symbols grouped per head so each head's circle and
+    its bare feature markers finish before the next head begins. Overlapping
+    symbols whose draw order is visible keep their original relative order. Each sign is centered on
     (500, 500) - on its face/trunk when present, otherwise on its bounding box
     - and the box recomputed to fit tightly.
 
