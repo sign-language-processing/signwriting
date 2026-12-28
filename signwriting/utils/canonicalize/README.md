@@ -45,10 +45,11 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
      placement (`±1 px`), promote the lowest-key matching marker into its
      full-head symbol and drop `S2ff00`; custom-shifted bare markers and
      distinct-position multi-head sequences are left untouched.
-   - The decomposition table and face-circle offsets are stored in
+   - The decomposition table (317 single-bare `S301-S36c` full heads) and
+     face-circle offsets (465 face-circle symbols total) are stored in
      `face_decompositions.json`, built offline from `signwriting-fonts`'s
-     `SuttonSignWritingOneD.ttf` composites and aligned to this package's
-     `SuttonSignWritingLine.ttf` via
+     `SuttonSignWritingOneD.ttf` composites plus same-base visual matching
+     against this package's bundled `SuttonSignWritingLine.ttf` via
      `python -m signwriting.utils.canonicalize.build_face_decompositions`.
 
 2. **Order by category.** Each symbol belongs to one ISWA category, sorted in

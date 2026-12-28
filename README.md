@@ -127,9 +127,11 @@ result_sign = join_signs_vertical(char_a, char_b)
 # M510x518S1f720490x481S14720496x496
 ```
 
-2. `canonicalize` rewrites a sign's symbols in a canonical order (by category,
-   then top-to-bottom, left-to-right), centers the sign, and tightens its box,
-   without changing the rendered image. See [`utils/canonicalize`](signwriting/utils/canonicalize/README.md).
+2. `canonicalize` normalizes co-located face markers to one full-head symbol
+   plus bare overlays, rewrites symbols in a canonical order (by category,
+   grouping bare facial markers per head, then top-to-bottom, left-to-right),
+   centers the sign, and tightens its box. See
+   [`utils/canonicalize`](signwriting/utils/canonicalize/README.md).
 
 ```python
 from signwriting.utils.canonicalize import canonicalize
