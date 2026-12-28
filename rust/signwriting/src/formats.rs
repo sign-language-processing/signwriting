@@ -82,13 +82,14 @@ pub(crate) fn push_u32_3digits(out: &mut String, v: i32) {
     }
 }
 
-/// Fast direct ASCII FSW scanner that emits `(box_symbol, box_pos)` and calls `on_sym(key, base, glyph, x, y)`
+/// Fast direct ASCII FSW scanner that emits `(box_symbol)` and calls `on_sym(key, base, glyph, x, y)`
 /// for every symbol without allocating an intermediate `Vec`.
 #[inline]
 pub(crate) fn scan_fsw_sign(fsw: &str, mut on_sym: impl FnMut([u8; 6], u32, usize, i32, i32)) -> u8 {
     let s = fsw.as_bytes();
     let len = s.len();
     let mut box_symbol = b'M';
+    let mut i = 0;
     if len >= 8
         && matches!(s[0], b'B' | b'L' | b'M' | b'R')
         && s[4] == b'x'
@@ -100,16 +101,16 @@ pub(crate) fn scan_fsw_sign(fsw: &str, mut on_sym: impl FnMut([u8; 6], u32, usiz
         && s[7].is_ascii_digit()
     {
         box_symbol = s[0];
+        i = 8; // Box header is 8 bytes; no symbol can start inside it.
     } else {
-        for i in 0..len {
-            if matches!(s[i], b'B' | b'L' | b'M' | b'R') && position(&s[i + 1..]).is_some() {
-                box_symbol = s[i];
+        for j in 0..len {
+            if matches!(s[j], b'B' | b'L' | b'M' | b'R') && position(&s[j + 1..]).is_some() {
+                box_symbol = s[j];
                 break;
             }
         }
     }
 
-    let mut i = 0;
     while i + 13 <= len {
         if s[i] == b'S' && matches!(s[i + 1], b'1'..=b'3') && matches!(s[i + 4], b'0'..=b'5') {
             if let (Some(h2), Some(h3), Some(h5)) = (hex_digit(s[i + 2]), hex_digit(s[i + 3]), hex_digit(s[i + 5])) {

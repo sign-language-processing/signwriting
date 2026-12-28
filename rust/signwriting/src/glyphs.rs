@@ -2,6 +2,8 @@
 
 use std::sync::OnceLock;
 
+use crate::face_data::head_circle_offset_by_glyph;
+
 static BLOB: &[u8] = include_bytes!("../data/glyphs.bin");
 const N: usize = 768 * 96;
 const NO_WHITE: u32 = u32::MAX;
@@ -19,7 +21,7 @@ struct GlyphDesc {
 }
 
 pub struct Glyphs {
-    /// Interleaved `(w: 7 bits) | (h: 7 bits << 7) | (has_white: 1 bit << 14)` — single `u16` load.
+    /// Interleaved `(w: 7b) | (h: 7b << 7) | (has_white: 1b << 14) | (is_head: 1b << 15)` — single `u16` load.
     meta: Vec<u16>,
     /// Compact per-glyph ink descriptor — single cache-line read.
     desc: Vec<GlyphDesc>,
@@ -103,8 +105,9 @@ pub fn glyphs() -> &'static Glyphs {
             let oy = raw[3 * N + i] as i8;
             let bw = raw[4 * N + i];
             let bh = raw[5 * N + i];
+            let is_h: u16 = if head_circle_offset_by_glyph(i).is_some() { 1 << 15 } else { 0 };
             if bw == 0 || bh == 0 {
-                meta[i] = w | (h << 7);
+                meta[i] = w | (h << 7) | is_h;
                 continue;
             }
             let stride = usize::from(bw).div_ceil(8);
@@ -130,7 +133,7 @@ pub fn glyphs() -> &'static Glyphs {
                 } else {
                     (NO_WHITE, 0u16)
                 };
-                meta[i] = w | (h << 7) | has_w;
+                meta[i] = w | (h << 7) | has_w | is_h;
                 desc[i] = GlyphDesc { ox, oy, bw, bh, line_off, white_off };
             } else {
                 let line_off = wide_u128.len() as u32;
@@ -151,7 +154,7 @@ pub fn glyphs() -> &'static Glyphs {
                 } else {
                     (NO_WHITE, 0u16)
                 };
-                meta[i] = w | (h << 7) | has_w;
+                meta[i] = w | (h << 7) | has_w | is_h;
                 desc[i] = GlyphDesc { ox, oy, bw, bh, line_off, white_off };
             }
         }
@@ -192,6 +195,13 @@ impl Glyphs {
     pub fn size(&self, key: usize) -> (i32, i32) {
         let m = self.meta[key];
         (i32::from(m & 0x7f), i32::from((m >> 7) & 0x7f))
+    }
+
+    /// `(width, height, has_white, is_head)` in a single `u16` load.
+    #[inline(always)]
+    pub fn meta_flags(&self, key: usize) -> (u8, u8, bool, bool) {
+        let m = self.meta[key];
+        ((m & 0x7f) as u8, ((m >> 7) & 0x7f) as u8, (m & (1 << 14)) != 0, (m & (1 << 15)) != 0)
     }
 
     /// `(width, height, has_white)` in a single `u16` load.

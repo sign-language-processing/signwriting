@@ -2,6 +2,7 @@
 //! z-order-preserving topological sort, face/trunk centering, and tight sign box.
 
 use std::fmt;
+use std::mem::MaybeUninit;
 
 use crate::face_data::{
     bare_to_heads_by_glyph, decomposition_by_glyph, head_circle_offset, head_circle_offset_by_glyph,
@@ -46,8 +47,8 @@ struct Symbol {
     grp_y: i16,
     w: u8,
     h: u8,
-    /// Bits 0..3: category rank (0..4); bit 7: `has_white`.
-    cat_white: u8,
+    /// Bits 0..3: category rank (0..4); bit 6: `is_head`; bit 7: `has_white`.
+    flags: u8,
     sub: u8,
 }
 
@@ -62,18 +63,23 @@ impl Symbol {
         grp_y: 0,
         w: 0,
         h: 0,
-        cat_white: 0,
+        flags: 0,
         sub: 0,
     };
 
     #[inline(always)]
     fn cat(self) -> u8 {
-        self.cat_white & 0x0f
+        self.flags & 0x0f
+    }
+
+    #[inline(always)]
+    fn is_head(self) -> bool {
+        (self.flags & 0x40) != 0
     }
 
     #[inline(always)]
     fn has_white(self) -> bool {
-        (self.cat_white & 0x80) != 0
+        (self.flags & 0x80) != 0
     }
 
     #[inline(always)]
@@ -99,55 +105,73 @@ impl Symbol {
     }
 }
 
-/// Stack-backed small vector (up to `STACK_CAP` elements without heap allocation).
-enum SmallBuf<T: Copy> {
-    Stack { buf: [T; STACK_CAP], len: usize },
-    Heap(Vec<T>),
+/// Zero-init stack-backed small buffer (`MaybeUninit` avoids `memset` of unused slots).
+struct SmallBuf<T: Copy> {
+    stack: [MaybeUninit<T>; STACK_CAP],
+    len: usize,
+    heap: Vec<T>,
 }
 
 impl<T: Copy> SmallBuf<T> {
     #[inline(always)]
-    fn new(zero: T) -> Self {
-        Self::Stack { buf: [zero; STACK_CAP], len: 0 }
+    fn new() -> Self {
+        Self {
+            stack: [MaybeUninit::uninit(); STACK_CAP],
+            len: 0,
+            heap: Vec::new(),
+        }
     }
 
     #[inline(always)]
     fn push(&mut self, val: T) {
-        match self {
-            Self::Stack { buf, len } => {
-                if *len < STACK_CAP {
-                    buf[*len] = val;
-                    *len += 1;
-                } else {
-                    let mut v = Vec::with_capacity(STACK_CAP * 2);
-                    v.extend_from_slice(&buf[..*len]);
-                    v.push(val);
-                    *self = Self::Heap(v);
-                }
+        if self.heap.is_empty() {
+            if self.len < STACK_CAP {
+                self.stack[self.len].write(val);
+                self.len += 1;
+                return;
             }
-            Self::Heap(v) => v.push(val),
+            self.heap.reserve(STACK_CAP * 2);
+            for slot in &self.stack[..self.len] {
+                // SAFETY: `0..self.len` are initialized.
+                self.heap.push(unsafe { slot.assume_init() });
+            }
+        }
+        self.heap.push(val);
+    }
+
+    #[inline(always)]
+    fn truncate(&mut self, new_len: usize) {
+        if self.heap.is_empty() {
+            debug_assert!(new_len <= self.len);
+            self.len = new_len;
+        } else {
+            self.heap.truncate(new_len);
         }
     }
 
     #[inline(always)]
     fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Stack { buf, len } => &buf[..*len],
-            Self::Heap(v) => v.as_slice(),
+        if self.heap.is_empty() {
+            // SAFETY: `0..self.len` are initialized and `MaybeUninit<T>` has the same layout as `T`.
+            unsafe { std::slice::from_raw_parts(self.stack.as_ptr().cast::<T>(), self.len) }
+        } else {
+            self.heap.as_slice()
         }
     }
 
     #[inline(always)]
     fn as_mut_slice(&mut self) -> &mut [T] {
-        match self {
-            Self::Stack { buf, len } => &mut buf[..*len],
-            Self::Heap(v) => v.as_mut_slice(),
+        if self.heap.is_empty() {
+            // SAFETY: `0..self.len` are initialized and `MaybeUninit<T>` has the same layout as `T`.
+            unsafe { std::slice::from_raw_parts_mut(self.stack.as_mut_ptr().cast::<T>(), self.len) }
+        } else {
+            self.heap.as_mut_slice()
         }
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
-        self.as_slice().len()
+        if self.heap.is_empty() { self.len } else { self.heap.len() }
     }
 
     #[inline(always)]
@@ -205,9 +229,9 @@ fn build_symbol(g: &Glyphs, key: [u8; 6], base: u32, glyph: usize, x: i32, y: i3
     if glyph + 1 >= 0x10000 {
         return Err(CanonicalizeError::GlyphOutOfRange);
     }
-    let (w, h, has_white) = g.size_and_white(glyph);
+    let (w, h, has_white, is_head) = g.meta_flags(glyph);
     let cat = category_rank(base);
-    let cat_white = cat | if has_white { 0x80 } else { 0 };
+    let flags = cat | if is_head { 0x40 } else { 0 } | if has_white { 0x80 } else { 0 };
     Ok(Symbol {
         key,
         glyph: glyph as u16,
@@ -216,9 +240,9 @@ fn build_symbol(g: &Glyphs, key: [u8; 6], base: u32, glyph: usize, x: i32, y: i3
         y: y as i16,
         grp_x: x as i16,
         grp_y: y as i16,
-        w: w as u8,
-        h: h as u8,
-        cat_white,
+        w,
+        h,
+        flags,
         sub: 0,
     })
 }
@@ -385,31 +409,43 @@ enum Rewrite {
     Replace(Symbol),
 }
 
-fn apply_rewrites(
+/// Compact `symbols` and `prov` in-place (zero temporary `SmallBuf` copies or `memmove`s).
+fn apply_rewrites_in_place(
     symbols: &mut SmallBuf<Symbol>,
     rewritten: &[Rewrite],
-    prov: &mut Option<SmallBuf<ProvEntry>>,
+    prov: &mut SmallBuf<ProvEntry>,
+    has_prov: &mut bool,
     rewritten_prov: &[ProvEntry],
 ) {
-    let mut next_syms = SmallBuf::new(Symbol::ZERO);
-    let mut next_prov = SmallBuf::new(ProvEntry::UNCHANGED);
-    let s_slice = symbols.as_slice();
-    let p_slice = prov.as_ref().map(SmallBuf::as_slice);
-    for idx in 0..s_slice.len() {
-        match rewritten[idx] {
+    let n = symbols.len();
+    if !*has_prov {
+        for _ in 0..n {
+            prov.push(ProvEntry::UNCHANGED);
+        }
+        *has_prov = true;
+    }
+    let syms = symbols.as_mut_slice();
+    let provs = prov.as_mut_slice();
+    let mut w = 0usize;
+    for r in 0..n {
+        match rewritten[r] {
             Rewrite::Keep => {
-                next_syms.push(s_slice[idx]);
-                next_prov.push(p_slice.map_or(ProvEntry::UNCHANGED, |p| p[idx]));
+                if w != r {
+                    syms[w] = syms[r];
+                    provs[w] = provs[r];
+                }
+                w += 1;
             }
             Rewrite::Delete => {}
             Rewrite::Replace(rep) => {
-                next_syms.push(rep);
-                next_prov.push(rewritten_prov[idx]);
+                syms[w] = rep;
+                provs[w] = rewritten_prov[r];
+                w += 1;
             }
         }
     }
-    *symbols = next_syms;
-    *prov = Some(next_prov);
+    symbols.truncate(w);
+    prov.truncate(w);
 }
 
 #[inline]
@@ -435,7 +471,8 @@ fn promotion_slot(g: &Glyphs, syms: &[Symbol], bi: usize, j: usize) -> Option<us
 fn promote_blank_heads(
     g: &Glyphs,
     symbols: &mut SmallBuf<Symbol>,
-    prov: &mut Option<SmallBuf<ProvEntry>>,
+    prov: &mut SmallBuf<ProvEntry>,
+    has_prov: &mut bool,
 ) {
     let s_slice = symbols.as_slice();
     let n = s_slice.len();
@@ -492,7 +529,7 @@ fn promote_blank_heads(
         let mut best: Option<([u8; 6], i32, i32, usize, usize)> = None;
         for (j, s) in s_slice.iter().enumerate() {
             let used = if n <= 64 { (used_mask & (1u64 << j)) != 0 } else { used_vec[j] };
-            if j == bi || used {
+            if j == bi || used || s.cat() != 0 {
                 continue;
             }
             let (bx, by) = (i32::from(s.x), i32::from(s.y));
@@ -518,13 +555,15 @@ fn promote_blank_heads(
             head.grp_y = head.y;
             promoted[slot] = Rewrite::Replace(head);
             promoted[other] = Rewrite::Delete;
-            let orig_bi = match prov.as_ref() {
-                Some(p) if p.as_slice()[bi].count > 0 => p.as_slice()[bi].raw[0],
-                _ => s_slice[bi],
+            let orig_bi = if *has_prov && prov.as_slice()[bi].count > 0 {
+                prov.as_slice()[bi].raw[0]
+            } else {
+                s_slice[bi]
             };
-            let orig_j = match prov.as_ref() {
-                Some(p) if p.as_slice()[j].count > 0 => p.as_slice()[j].raw[0],
-                _ => s_slice[j],
+            let orig_j = if *has_prov && prov.as_slice()[j].count > 0 {
+                prov.as_slice()[j].raw[0]
+            } else {
+                s_slice[j]
             };
             promoted_prov[slot] = ProvEntry::two(orig_bi, orig_j);
             if n <= 64 {
@@ -537,7 +576,7 @@ fn promote_blank_heads(
     }
 
     if any_promoted {
-        apply_rewrites(symbols, promoted, prov, promoted_prov);
+        apply_rewrites_in_place(symbols, promoted, prov, has_prov, promoted_prov);
     }
 }
 
@@ -619,40 +658,40 @@ fn rewrite_head_group(g: &Glyphs, comp: &[HeadNode], rewritten: &mut [Rewrite], 
     }
 }
 
-/// Only invoked when `head_count >= 2 || has_blank` (skipped completely on ~80% of signs!).
+/// Only invoked when `head_count >= 2 || has_blank`.
 #[inline(never)]
 fn normalize_colocated_faces_slow(
     g: &Glyphs,
     symbols: &mut SmallBuf<Symbol>,
+    prov: &mut SmallBuf<ProvEntry>,
     has_blank: bool,
-) -> Option<SmallBuf<ProvEntry>> {
+) -> bool {
     let n = symbols.len();
     let mut heads_buf = [HeadNode { idx: 0, key: [0; 6], base: 0, glyph: 0, x: 0, y: 0, hx: 0, hy: 0 }; 16];
     let mut heads_len = 0usize;
     let mut heads_overflow: Vec<HeadNode> = Vec::new();
 
     for (idx, s) in symbols.as_slice().iter().enumerate() {
-        if s.cat() != 0 {
+        if !s.is_head() {
             continue;
         }
         let glyph = usize::from(s.glyph);
-        if let Some((hdx, hdy)) = head_circle_offset_by_glyph(glyph) {
-            let (x, y) = (i32::from(s.x), i32::from(s.y));
-            let node = HeadNode { idx, key: s.key, base: s.base, glyph, x, y, hx: x + hdx, hy: y + hdy };
-            if heads_overflow.is_empty() && heads_len < 16 {
-                heads_buf[heads_len] = node;
-                heads_len += 1;
-            } else {
-                if heads_overflow.is_empty() {
-                    heads_overflow.extend_from_slice(&heads_buf[..heads_len]);
-                }
-                heads_overflow.push(node);
+        let (hdx, hdy) = head_circle_offset_by_glyph(glyph).unwrap();
+        let (x, y) = (i32::from(s.x), i32::from(s.y));
+        let node = HeadNode { idx, key: s.key, base: s.base, glyph, x, y, hx: x + hdx, hy: y + hdy };
+        if heads_overflow.is_empty() && heads_len < 16 {
+            heads_buf[heads_len] = node;
+            heads_len += 1;
+        } else {
+            if heads_overflow.is_empty() {
+                heads_overflow.extend_from_slice(&heads_buf[..heads_len]);
             }
+            heads_overflow.push(node);
         }
     }
 
     let heads: &[HeadNode] = if heads_overflow.is_empty() { &heads_buf[..heads_len] } else { &heads_overflow };
-    let mut prov: Option<SmallBuf<ProvEntry>> = None;
+    let mut has_prov = false;
 
     if heads.len() >= 2 {
         let mut any_close = false;
@@ -693,29 +732,66 @@ fn normalize_colocated_faces_slow(
                         rewritten_prov[idx] = ProvEntry::one(s_slice[idx]);
                     }
                 }
-                apply_rewrites(symbols, rewritten, &mut prov, rewritten_prov);
+                apply_rewrites_in_place(symbols, rewritten, prov, &mut has_prov, rewritten_prov);
             }
         }
     }
 
     if has_blank {
-        promote_blank_heads(g, symbols, &mut prov);
+        promote_blank_heads(g, symbols, prov, &mut has_prov);
     }
-    prov
+    has_prov
 }
 
 /// Assign `(grp_y, grp_x, sub)` in-place on face symbols. Returns `true` if face grouping is active.
 fn assign_face_groups(symbols: &mut [Symbol]) -> bool {
     let mut face_count = 0usize;
-    for s in symbols.iter() {
+    let mut head_count = 0usize;
+    let mut first_head_idx = 0usize;
+    for (idx, s) in symbols.iter().enumerate() {
         if s.cat() == 0 {
             face_count += 1;
+            if s.is_head() || s.base == 0x2ff {
+                if head_count == 0 {
+                    first_head_idx = idx;
+                }
+                head_count += 1;
+            }
         }
     }
-    if face_count < 2 {
+    if face_count < 2 || head_count == 0 {
         return false;
     }
 
+    // Fast path for the ~90% common face case: exactly 1 head anchor + bare markers.
+    if head_count == 1 {
+        let hs = symbols[first_head_idx];
+        let (hdx, hdy) = if hs.is_head() {
+            head_circle_offset_by_glyph(usize::from(hs.glyph)).unwrap()
+        } else {
+            (0, 0)
+        };
+        let gx = hs.x + hdx as i16;
+        let gy = hs.y + hdy as i16;
+        for (idx, s) in symbols.iter_mut().enumerate() {
+            if s.cat() == 0 {
+                s.grp_x = gx;
+                s.grp_y = gy;
+                s.sub = if idx == first_head_idx {
+                    if u32::from(s.base) <= HEAD_SHAPE_MAX { 0 } else { 1 }
+                } else {
+                    2
+                };
+            }
+        }
+        return true;
+    }
+
+    assign_face_groups_multi(symbols)
+}
+
+#[inline(never)]
+fn assign_face_groups_multi(symbols: &mut [Symbol]) -> bool {
     let mut raw_buf = [(0usize, 0i32, 0i32, 0i32, 0i32); 16];
     let mut raw_len = 0usize;
     let mut raw_overflow: Vec<(usize, i32, i32, i32, i32)> = Vec::new();
@@ -725,7 +801,8 @@ fn assign_face_groups(symbols: &mut [Symbol]) -> bool {
             continue;
         }
         let (sx, sy) = (i32::from(s.x), i32::from(s.y));
-        let item = if let Some((hdx, hdy)) = head_circle_offset_by_glyph(usize::from(s.glyph)) {
+        let item = if s.is_head() {
+            let (hdx, hdy) = head_circle_offset_by_glyph(usize::from(s.glyph)).unwrap();
             Some((idx, sy + hdy, sx + hdx, 2 * (sx + hdx) + 36, 2 * (sy + hdy) + 36))
         } else if s.base == 0x2ff {
             Some((idx, sy, sx, 2 * sx + i32::from(s.w), 2 * sy + i32::from(s.h)))
@@ -747,9 +824,6 @@ fn assign_face_groups(symbols: &mut [Symbol]) -> bool {
 
     let raw_heads: &[(usize, i32, i32, i32, i32)] =
         if raw_overflow.is_empty() { &raw_buf[..raw_len] } else { &raw_overflow };
-    if raw_heads.is_empty() {
-        return false;
-    }
 
     let mut anchors_buf = [(0i32, 0i32, 0i32, 0i32); 16];
     let mut anchors_len = 0usize;
@@ -827,8 +901,52 @@ fn raw_pair_order_matters(g: &Glyphs, si: &Symbol, pi: &ProvEntry, sj: &Symbol, 
     false
 }
 
+/// Fast inline insertion sort for tiny slices (`n <= 16`, >98% of signs), precomputing the packed key once.
 #[inline]
 fn sort_slice_no_edges(symbols: &mut [Symbol], grouped: bool) {
+    let n = symbols.len();
+    if n <= 16 {
+        if grouped {
+            let mut keys = [0u128; 16];
+            for i in 0..n {
+                keys[i] = symbols[i].sort_key_grouped();
+            }
+            for i in 1..n {
+                let k = keys[i];
+                if k < keys[i - 1] {
+                    let s = symbols[i];
+                    let mut j = i;
+                    while j > 0 && k < keys[j - 1] {
+                        keys[j] = keys[j - 1];
+                        symbols[j] = symbols[j - 1];
+                        j -= 1;
+                    }
+                    keys[j] = k;
+                    symbols[j] = s;
+                }
+            }
+        } else {
+            let mut keys = [0u64; 16];
+            for i in 0..n {
+                keys[i] = symbols[i].sort_key_simple();
+            }
+            for i in 1..n {
+                let k = keys[i];
+                if k < keys[i - 1] {
+                    let s = symbols[i];
+                    let mut j = i;
+                    while j > 0 && k < keys[j - 1] {
+                        keys[j] = keys[j - 1];
+                        symbols[j] = symbols[j - 1];
+                        j -= 1;
+                    }
+                    keys[j] = k;
+                    symbols[j] = s;
+                }
+            }
+        }
+        return;
+    }
     if grouped {
         symbols.sort_unstable_by_key(|s| s.sort_key_grouped());
     } else {
@@ -927,7 +1045,6 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
     }
 
     if n <= 64 {
-        // Fast scan: find whether any order-sensitive edge exists BEFORE zeroing `[u64; 64]` adjacency.
         let mut first_edge: Option<(usize, usize)> = None;
         'scan: for i in 0..n - 1 {
             let si = &symbols[i];
@@ -989,7 +1106,6 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
         return;
     }
 
-    // Fallback for unusually large signs (> 64 symbols)
     let mut successors: Option<Vec<Vec<usize>>> = None;
     let mut indegree: Vec<u32> = Vec::new();
     for i in 0..n - 1 {
@@ -1032,11 +1148,13 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
     symbols.copy_from_slice(&ordered);
 }
 
-type ParsedSign = (u8, SmallBuf<Symbol>, Option<SmallBuf<ProvEntry>>);
-
 #[inline]
-fn parse_and_normalize(g: &Glyphs, fsw: &str) -> Result<ParsedSign, CanonicalizeError> {
-    let mut symbols = SmallBuf::new(Symbol::ZERO);
+fn parse_and_normalize_into(
+    g: &Glyphs,
+    fsw: &str,
+    symbols: &mut SmallBuf<Symbol>,
+    prov: &mut SmallBuf<ProvEntry>,
+) -> Result<(u8, bool), CanonicalizeError> {
     let mut head_count = 0usize;
     let mut has_blank = false;
     let mut err: Option<CanonicalizeError> = None;
@@ -1047,7 +1165,7 @@ fn parse_and_normalize(g: &Glyphs, fsw: &str) -> Result<ParsedSign, Canonicalize
         }
         match build_symbol(g, key, base, glyph, x, y) {
             Ok(sym) => {
-                if sym.cat() == 0 && head_circle_offset_by_glyph(glyph).is_some() {
+                if sym.is_head() {
                     head_count += 1;
                     if glyph == BLANK_HEAD_GLYPH {
                         has_blank = true;
@@ -1062,12 +1180,12 @@ fn parse_and_normalize(g: &Glyphs, fsw: &str) -> Result<ParsedSign, Canonicalize
         return Err(e);
     }
 
-    let prov = if symbols.len() >= 2 && (head_count >= 2 || has_blank) {
-        normalize_colocated_faces_slow(g, &mut symbols, has_blank)
+    let has_prov = if symbols.len() >= 2 && (head_count >= 2 || has_blank) {
+        normalize_colocated_faces_slow(g, symbols, prov, has_blank)
     } else {
-        None
+        false
     };
-    Ok((box_letter, symbols, prov))
+    Ok((box_letter, has_prov))
 }
 
 /// Return `(box_letter, canonically_ordered_symbols)` WITHOUT bbox re-centering or clamping.
@@ -1076,8 +1194,10 @@ pub fn canonical_order_raw(fsw: &str) -> Result<(u8, Vec<Placed>), CanonicalizeE
         return Err(CanonicalizeError::NonAscii);
     }
     let g = glyphs();
-    let (box_letter, mut symbols, prov) = parse_and_normalize(g, fsw)?;
-    sort_canonical_in_place(g, symbols.as_mut_slice(), prov.as_ref().map(SmallBuf::as_slice));
+    let mut symbols = SmallBuf::new();
+    let mut prov = SmallBuf::new();
+    let (box_letter, has_prov) = parse_and_normalize_into(g, fsw, &mut symbols, &mut prov)?;
+    sort_canonical_in_place(g, symbols.as_mut_slice(), has_prov.then(|| prov.as_slice()));
     let ordered = symbols
         .as_slice()
         .iter()
@@ -1087,7 +1207,9 @@ pub fn canonical_order_raw(fsw: &str) -> Result<(u8, Vec<Placed>), CanonicalizeE
 }
 
 fn canonicalize_sign_into(g: &Glyphs, fsw: &str, out: &mut Vec<u8>) -> Result<(), CanonicalizeError> {
-    let (box_letter, mut symbols, prov) = parse_and_normalize(g, fsw)?;
+    let mut symbols = SmallBuf::new();
+    let mut prov = SmallBuf::new();
+    let (box_letter, has_prov) = parse_and_normalize_into(g, fsw, &mut symbols, &mut prov)?;
     if symbols.is_empty() {
         out.extend_from_slice(fsw.as_bytes());
         return Ok(());
@@ -1127,7 +1249,7 @@ fn canonicalize_sign_into(g: &Glyphs, fsw: &str, out: &mut Vec<u8>) -> Result<()
     let clamp = min_x < 250 || min_y < 250 || box_x > 750 || box_y > 750;
     let fix = |v: i32| if clamp { v.clamp(250, 749) } else { v };
 
-    sort_canonical_in_place(g, syms, prov.as_ref().map(SmallBuf::as_slice));
+    sort_canonical_in_place(g, syms, has_prov.then(|| prov.as_slice()));
 
     out.reserve(8 + syms.len() * 13);
     out.push(box_letter);
@@ -1159,5 +1281,6 @@ pub fn canonicalize(fsw: &str) -> Result<String, CanonicalizeError> {
         out.push(b' ');
         canonicalize_sign_into(g, part, &mut out)?;
     }
-    Ok(String::from_utf8(out).unwrap())
+    // SAFETY: `fsw.is_ascii()` was checked above and every emitted byte is ASCII (`0x20..=0x7a`).
+    Ok(unsafe { String::from_utf8_unchecked(out) })
 }
