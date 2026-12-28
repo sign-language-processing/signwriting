@@ -6,8 +6,9 @@ Combines:
    ``SuttonSignWritingLine.ttf`` (and verified against sibling bare fills so
    swapped 1D composites such as ``S36300``/``S36500`` use the matching bare glyph).
 2. Same-base, same-rotation visual matching against ``SuttonSignWritingLine.ttf``
-   for remaining single-bare full-head symbols drawn as simple outlines in the 1D
-   font (such as ``S359..S35d``, ``S35f..S361``, ``S33100``, ``S36a00..S36c00``).
+   for remaining single-bare full-head symbols (directional heads ``S3010x..S3090x``
+   and simple-outline feature heads such as ``S359..S35d``, ``S35f..S361``,
+   ``S33100``, ``S36a00..S36c00``).
 
 Output sections in ``face_decompositions.json``:
 - ``decompositions``: ``{full_head_sym: [bare_sym, dx, dy]}`` with ``(dx, dy)``
@@ -230,7 +231,7 @@ def _same_base_bare(sym: str, all_circles: Dict[str, Tuple[int, int]]) -> List[s
 def _extract_decompositions(  # pylint: disable=too-many-locals
     glyf, all_circles: Dict[str, Tuple[int, int]], head_g: np.ndarray
 ) -> Dict[str, List]:
-    """Build ``S30a..S36c`` -> ``[bare_symbol, dx, dy]`` from 1D composites plus 2D line matching."""
+    """Build ``S301..S36c`` -> ``[bare_symbol, dx, dy]`` from 1D composites plus 2D line matching."""
     head = glyf["S2ff00"]
     decompositions: Dict[str, List] = {}
 

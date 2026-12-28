@@ -562,11 +562,11 @@ def canonicalize(fsw: str) -> str:
     marker at its canonical offset is promoted to that full-head symbol).
     Symbols are then ordered by category (faces, other, hands, contact,
     movement) and within a category top-to-bottom, left-to-right, then by
-    symbol key — with face symbols grouped per head so each head's circle and
+    symbol key - with face symbols grouped per head so each head's circle and
     its bare feature markers finish before the next head begins. Overlapping
-    symbols whose draw order is visible keep their original relative order. Each sign is centered on
-    (500, 500) - on its face/trunk when present, otherwise on its bounding box
-    - and the box recomputed to fit tightly.
+    symbols whose draw order is visible keep their original relative order.
+    Each sign is centered on (500, 500) - on its face/trunk when present,
+    otherwise on its bounding box - and the box recomputed to fit tightly.
 
     ``fsw`` may hold multiple whitespace-separated signs; each is canonicalized
     independently (``fsw_to_sign`` greedily absorbs every symbol into the first
