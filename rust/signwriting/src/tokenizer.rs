@@ -1,8 +1,35 @@
 //! FSW <-> SignWritingTokenizer token stream conversions.
 
-use crate::formats::{fsw_to_sign, hex_digit, push_u32_3digits, py_space};
+use std::sync::OnceLock;
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+use crate::formats::{fsw_to_sign, hex_digit, py_space, DIGITS3};
+
+const C_TOKS: [&str; 6] = ["c0", "c1", "c2", "c3", "c4", "c5"];
+const R_TOKS: [&str; 16] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "ra", "rb", "rc", "rd", "re", "rf",
+];
+
+fn p_tok_table() -> &'static Vec<String> {
+    static P: OnceLock<Vec<String>> = OnceLock::new();
+    P.get_or_init(|| {
+        (0..1000)
+            .map(|v| {
+                let d = DIGITS3[v];
+                String::from_utf8(vec![b'p', d[0], d[1], d[2]]).unwrap()
+            })
+            .collect()
+    })
+}
+
+#[inline]
+fn box_str(b: u8) -> &'static str {
+    match b {
+        b'B' => "B",
+        b'L' => "L",
+        b'R' => "R",
+        _ => "M",
+    }
+}
 
 /// The head of `SignWritingTokenizer.text_to_tokens`: inserts a space before every box letter,
 /// strips `\bA\w*\b` sorting prefixes, and collapses runs of ASCII spaces.
@@ -27,49 +54,76 @@ pub fn text_to_signs(fsw: &str) -> String {
     out.trim_matches(py_space).to_owned()
 }
 
+/// Zero-allocation streaming tokenizer: invokes `on_tok` for every token `SignWritingTokenizer.text_to_tokens`
+/// would yield, without allocating `String`s per token.
+pub fn for_each_token(text: &str, box_position: bool, mut on_tok: impl FnMut(&str)) {
+    let p_tbl = p_tok_table();
+    let emit_piece = |piece: &str, on_tok: &mut dyn FnMut(&str)| {
+        let sign = fsw_to_sign(piece);
+        on_tok(box_str(sign.box_symbol));
+        if box_position {
+            let (bx, by) = sign.box_position;
+            if (0..1000).contains(&bx) {
+                on_tok(&p_tbl[bx as usize]);
+            } else {
+                on_tok(&format!("p{bx}"));
+            }
+            if (0..1000).contains(&by) {
+                on_tok(&p_tbl[by as usize]);
+            } else {
+                on_tok(&format!("p{by}"));
+            }
+        } else {
+            on_tok("p500");
+            on_tok("p500");
+        }
+        for (key, x, y) in sign.symbols {
+            on_tok(std::str::from_utf8(&key[..4]).unwrap());
+            on_tok(C_TOKS[hex_digit(key[4]).unwrap() as usize]);
+            on_tok(R_TOKS[hex_digit(key[5]).unwrap() as usize]);
+            if (0..1000).contains(&x) {
+                on_tok(&p_tbl[x as usize]);
+            } else {
+                on_tok(&format!("p{x}"));
+            }
+            if (0..1000).contains(&y) {
+                on_tok(&p_tbl[y as usize]);
+            } else {
+                on_tok(&format!("p{y}"));
+            }
+        }
+    };
+
+    // Fast path for clean ASCII FSW with no 'A' sorting prefix and no consecutive/leading/trailing spaces
+    // and no glued box letters inside a piece: scan directly without allocating `text_to_signs`.
+    let bytes = text.as_bytes();
+    if text.is_ascii()
+        && !bytes.is_empty()
+        && !bytes[0].is_ascii_whitespace()
+        && !bytes[bytes.len() - 1].is_ascii_whitespace()
+        && !bytes.contains(&b'A')
+        && !bytes.windows(2).any(|w| w[0] == b' ' && w[1] == b' ')
+        && !bytes.iter().skip(1).enumerate().any(|(i, &b)| {
+            matches!(b, b'M' | b'L' | b'B' | b'R') && bytes[i] != b' '
+        })
+    {
+        for piece in text.split(' ') {
+            emit_piece(piece, &mut on_tok);
+        }
+        return;
+    }
+
+    let normalized = text_to_signs(text);
+    for piece in normalized.split(' ') {
+        emit_piece(piece, &mut on_tok);
+    }
+}
+
 /// Tokenize an FSW string into `SignWritingTokenizer` tokens.
 /// Matches `SignWritingTokenizer.text_to_tokens(text, box_position=box_position)`.
 pub fn text_to_tokens(text: &str, box_position: bool) -> Vec<String> {
-    let normalized = text_to_signs(text);
-    let mut out = Vec::with_capacity(normalized.len() / 2 + 4);
-    for piece in normalized.split(' ') {
-        let sign = fsw_to_sign(piece);
-        out.push((sign.box_symbol as char).to_string());
-        if box_position {
-            let mut px = String::with_capacity(4);
-            px.push('p');
-            push_u32_3digits(&mut px, sign.box_position.0);
-            out.push(px);
-            let mut py = String::with_capacity(4);
-            py.push('p');
-            push_u32_3digits(&mut py, sign.box_position.1);
-            out.push(py);
-        } else {
-            out.push("p500".to_owned());
-            out.push("p500".to_owned());
-        }
-        for (key, x, y) in sign.symbols {
-            out.push(std::str::from_utf8(&key[..4]).unwrap().to_owned());
-            let fill = hex_digit(key[4]).unwrap();
-            let rot = hex_digit(key[5]).unwrap();
-            let mut c_tok = String::with_capacity(2);
-            c_tok.push('c');
-            c_tok.push(HEX_LOWER[fill as usize] as char);
-            out.push(c_tok);
-            let mut r_tok = String::with_capacity(2);
-            r_tok.push('r');
-            r_tok.push(HEX_LOWER[rot as usize] as char);
-            out.push(r_tok);
-            let mut px = String::with_capacity(4);
-            px.push('p');
-            push_u32_3digits(&mut px, x);
-            out.push(px);
-            let mut py = String::with_capacity(4);
-            py.push('p');
-            push_u32_3digits(&mut py, y);
-            out.push(py);
-        }
-    }
+    let mut out = Vec::with_capacity(text.len() / 2 + 4);
+    for_each_token(text, box_position, |tok| out.push(tok.to_owned()));
     out
 }
 

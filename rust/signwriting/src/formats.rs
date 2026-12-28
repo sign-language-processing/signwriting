@@ -47,19 +47,87 @@ pub(crate) fn hex_digit(b: u8) -> Option<u32> {
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-#[inline]
+const fn make_digits3() -> [[u8; 3]; 1000] {
+    let mut table = [[0u8; 3]; 1000];
+    let mut v = 0usize;
+    while v < 1000 {
+        table[v] = [(v / 100) as u8 + b'0', ((v / 10) % 10) as u8 + b'0', (v % 10) as u8 + b'0'];
+        v += 1;
+    }
+    table
+}
+
+pub(crate) static DIGITS3: [[u8; 3]; 1000] = make_digits3();
+
+#[inline(always)]
+pub(crate) fn push_bytes_3digits(out: &mut Vec<u8>, v: i32) {
+    if (0..1000).contains(&v) {
+        out.extend_from_slice(&DIGITS3[v as usize]);
+    } else {
+        use std::io::Write;
+        let _ = write!(out, "{v}");
+    }
+}
+
+#[inline(always)]
 pub(crate) fn push_u32_3digits(out: &mut String, v: i32) {
     if (0..1000).contains(&v) {
-        let d0 = (v / 100) as u8 + b'0';
-        let d1 = ((v / 10) % 10) as u8 + b'0';
-        let d2 = (v % 10) as u8 + b'0';
-        out.push(d0 as char);
-        out.push(d1 as char);
-        out.push(d2 as char);
+        let b = DIGITS3[v as usize];
+        out.push(b[0] as char);
+        out.push(b[1] as char);
+        out.push(b[2] as char);
     } else {
         use std::fmt::Write;
         let _ = write!(out, "{v}");
     }
+}
+
+/// Fast direct ASCII FSW scanner that emits `(box_symbol, box_pos)` and calls `on_sym(key, base, glyph, x, y)`
+/// for every symbol without allocating an intermediate `Vec`.
+#[inline]
+pub(crate) fn scan_fsw_sign(fsw: &str, mut on_sym: impl FnMut([u8; 6], u32, usize, i32, i32)) -> u8 {
+    let s = fsw.as_bytes();
+    let len = s.len();
+    let mut box_symbol = b'M';
+    if len >= 8
+        && matches!(s[0], b'B' | b'L' | b'M' | b'R')
+        && s[4] == b'x'
+        && s[1].is_ascii_digit()
+        && s[2].is_ascii_digit()
+        && s[3].is_ascii_digit()
+        && s[5].is_ascii_digit()
+        && s[6].is_ascii_digit()
+        && s[7].is_ascii_digit()
+    {
+        box_symbol = s[0];
+    } else {
+        for i in 0..len {
+            if matches!(s[i], b'B' | b'L' | b'M' | b'R') && position(&s[i + 1..]).is_some() {
+                box_symbol = s[i];
+                break;
+            }
+        }
+    }
+
+    let mut i = 0;
+    while i + 13 <= len {
+        if s[i] == b'S' && matches!(s[i + 1], b'1'..=b'3') && matches!(s[i + 4], b'0'..=b'5') {
+            if let (Some(h2), Some(h3), Some(h5)) = (hex_digit(s[i + 2]), hex_digit(s[i + 3]), hex_digit(s[i + 5])) {
+                if let Some((x, y)) = position(&s[i + 6..]) {
+                    let h1 = u32::from(s[i + 1] - b'0');
+                    let h4 = u32::from(s[i + 4] - b'0');
+                    let base = (h1 << 8) | (h2 << 4) | h3;
+                    let glyph = ((base - 0x100) * 96 + h4 * 16 + h5) as usize;
+                    let key = [s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]];
+                    on_sym(key, base, glyph, x, y);
+                    i += 13;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    box_symbol
 }
 
 /// Parse an FSW string into its box (`symbol`, `(x, y)`) and positioned symbols.

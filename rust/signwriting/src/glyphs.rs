@@ -4,25 +4,63 @@ use std::sync::OnceLock;
 
 static BLOB: &[u8] = include_bytes!("../data/glyphs.bin");
 const N: usize = 768 * 96;
+const NO_WHITE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct GlyphDesc {
+    ox: i8,
+    oy: i8,
+    bw: u8,
+    bh: u8,
+    /// Offset into `lines_u64` (when `bw <= 64`) or `wide_raw` (when `bw > 64`).
+    line_off: u32,
+    /// Offset into `whites_u64` (when `bw <= 64`) or `wide_raw` (when `bw > 64`); `NO_WHITE` if no white pixels.
+    white_off: u32,
+}
 
 pub struct Glyphs {
-    raw: Vec<u8>,
-    /// Interleaved `(w: 7 bits) | (h: 7 bits << 7) | (has_white: 1 bit << 14)` — single cache-line read.
+    /// Interleaved `(w: 7 bits) | (h: 7 bits << 7) | (has_white: 1 bit << 14)` — single `u16` load.
     meta: Vec<u16>,
-    /// Byte offset of each key's line bitmap; its white (`fill & !line`) bitmap sits `white_delta` further.
-    offset: Vec<u32>,
-    white_delta: usize,
+    /// Compact per-glyph ink descriptor — single cache-line read.
+    desc: Vec<GlyphDesc>,
+    /// Pre-unpacked left-aligned `u64` line rows for all glyphs with `bw <= 64` (99.89% of glyphs).
+    lines_u64: Vec<u64>,
+    /// Pre-unpacked left-aligned `u64` bare-white (`fill & !line`) rows for `bw <= 64` glyphs with white pixels.
+    whites_u64: Vec<u64>,
+    /// Pre-unpacked left-aligned `u128` rows for the 43 wide glyphs with `bw > 64`.
+    wide_u128: Vec<u128>,
 }
 
 /// One symbol's ink, positioned in sign coordinates.
+pub enum InkRows<'a> {
+    U64 { line: &'a [u64], white: &'a [u64] },
+    U128 { line: &'a [u128], white: &'a [u128] },
+}
+
 pub struct Ink<'a> {
     x: i32,
     y: i32,
     w: i32,
     h: i32,
-    stride: usize,
-    line: &'a [u8],
-    white: &'a [u8],
+    rows: InkRows<'a>,
+}
+
+#[inline]
+fn unpack_row_u64(bits: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in bits {
+        v = (v << 8) | u64::from(b);
+    }
+    v << (64 - 8 * bits.len())
+}
+
+#[inline]
+fn unpack_row_u128(bits: &[u8]) -> u128 {
+    let mut v = 0u128;
+    for &b in bits {
+        v = (v << 8) | u128::from(b);
+    }
+    v << (128 - 8 * bits.len())
 }
 
 pub fn glyphs() -> &'static Glyphs {
@@ -30,43 +68,94 @@ pub fn glyphs() -> &'static Glyphs {
     G.get_or_init(|| {
         let body = BLOB.strip_prefix(b"SWGLYPH1\n").expect("glyph table magic");
         let header_end = body.iter().position(|&b| b == b'\n').expect("glyph table header") + 1;
-        let mut raw = miniz_oxide::inflate::decompress_to_vec_zlib(&body[header_end + 4..]).expect("glyph table zlib");
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&body[header_end + 4..]).expect("glyph table zlib");
         let len = u32::from_le_bytes(body[header_end..header_end + 4].try_into().unwrap());
         assert_eq!(raw.len(), len as usize, "glyph table length");
-        let mut offset = Vec::with_capacity(N);
+
+        let mut raw_off = Vec::with_capacity(N);
         let mut at = 6 * N;
+        let mut total_u64_rows = 0usize;
         for i in 0..N {
-            offset.push(at as u32);
-            at += (raw[4 * N + i] as usize).div_ceil(8) * raw[5 * N + i] as usize;
-        }
-        let white_delta = at - 6 * N;
-        assert_eq!(at + white_delta, raw.len(), "glyph table bitmaps");
-        let mut meta_packed = vec![0u16; N];
-        // Convert fill bitmaps in-place to bare white (`fill & !line`) and populate interleaved `meta`.
-        let (meta_raw, bitmaps) = raw.split_at_mut(6 * N);
-        let (lines_part, fills_part) = bitmaps.split_at_mut(white_delta);
-        for i in 0..N {
-            let w = u16::from(meta_raw[i]);
-            let h = u16::from(meta_raw[N + i]);
-            let bw = usize::from(meta_raw[4 * N + i]);
-            let bh = usize::from(meta_raw[5 * N + i]);
-            let mut has_w = 0u16;
-            if bw != 0 && bh != 0 {
-                let len = bw.div_ceil(8) * bh;
-                let lo = offset[i] as usize - 6 * N;
-                let mut any = 0u8;
-                for (l, f) in lines_part[lo..lo + len].iter().zip(&mut fills_part[lo..lo + len]) {
-                    let wb = *f & !*l;
-                    *f = wb;
-                    any |= wb;
-                }
-                if any != 0 {
-                    has_w = 1 << 14;
-                }
+            raw_off.push(at as u32);
+            let bw = usize::from(raw[4 * N + i]);
+            let bh = usize::from(raw[5 * N + i]);
+            at += bw.div_ceil(8) * bh;
+            if bw > 0 && bw <= 64 {
+                total_u64_rows += bh;
             }
-            meta_packed[i] = w | (h << 7) | has_w;
         }
-        Glyphs { raw, meta: meta_packed, offset, white_delta }
+        let fill_delta = at - 6 * N;
+        assert_eq!(at + fill_delta, raw.len(), "glyph table bitmaps");
+
+        let mut meta = vec![0u16; N];
+        let mut desc = vec![
+            GlyphDesc { ox: 0, oy: 0, bw: 0, bh: 0, line_off: 0, white_off: NO_WHITE };
+            N
+        ];
+        let mut lines_u64 = Vec::with_capacity(total_u64_rows);
+        let mut whites_u64 = Vec::with_capacity(total_u64_rows / 3);
+        let mut wide_u128 = Vec::new();
+
+        for i in 0..N {
+            let w = u16::from(raw[i]);
+            let h = u16::from(raw[N + i]);
+            let ox = raw[2 * N + i] as i8;
+            let oy = raw[3 * N + i] as i8;
+            let bw = raw[4 * N + i];
+            let bh = raw[5 * N + i];
+            if bw == 0 || bh == 0 {
+                meta[i] = w | (h << 7);
+                continue;
+            }
+            let stride = usize::from(bw).div_ceil(8);
+            let bh_u = usize::from(bh);
+            let lo = raw_off[i] as usize;
+            let fo = lo + fill_delta;
+            if bw <= 64 {
+                let line_off = lines_u64.len() as u32;
+                let mut any_white = 0u64;
+                let mut tmp_white = [0u64; 128];
+                for r in 0..bh_u {
+                    let lr = unpack_row_u64(&raw[lo + r * stride..lo + (r + 1) * stride]);
+                    let fr = unpack_row_u64(&raw[fo + r * stride..fo + (r + 1) * stride]);
+                    let wr = fr & !lr;
+                    lines_u64.push(lr);
+                    tmp_white[r] = wr;
+                    any_white |= wr;
+                }
+                let (white_off, has_w) = if any_white != 0 {
+                    let wo = whites_u64.len() as u32;
+                    whites_u64.extend_from_slice(&tmp_white[..bh_u]);
+                    (wo, 1u16 << 14)
+                } else {
+                    (NO_WHITE, 0u16)
+                };
+                meta[i] = w | (h << 7) | has_w;
+                desc[i] = GlyphDesc { ox, oy, bw, bh, line_off, white_off };
+            } else {
+                let line_off = wide_u128.len() as u32;
+                let mut any_white = 0u128;
+                let mut tmp_white = [0u128; 128];
+                for r in 0..bh_u {
+                    let lr = unpack_row_u128(&raw[lo + r * stride..lo + (r + 1) * stride]);
+                    let fr = unpack_row_u128(&raw[fo + r * stride..fo + (r + 1) * stride]);
+                    let wr = fr & !lr;
+                    wide_u128.push(lr);
+                    tmp_white[r] = wr;
+                    any_white |= wr;
+                }
+                let (white_off, has_w) = if any_white != 0 {
+                    let wo = wide_u128.len() as u32;
+                    wide_u128.extend_from_slice(&tmp_white[..bh_u]);
+                    (wo, 1u16 << 14)
+                } else {
+                    (NO_WHITE, 0u16)
+                };
+                meta[i] = w | (h << 7) | has_w;
+                desc[i] = GlyphDesc { ox, oy, bw, bh, line_off, white_off };
+            }
+        }
+        Glyphs { meta, desc, lines_u64, whites_u64, wide_u128 }
     })
 }
 
@@ -121,27 +210,41 @@ impl Glyphs {
     /// Ink of `key` drawn at `(x, y)`.
     #[inline]
     pub fn ink(&self, key: usize, x: i32, y: i32) -> Ink<'_> {
-        let field = |f: usize| self.raw[f * N + key];
-        let (w, h) = (usize::from(field(4)), usize::from(field(5)));
-        let stride = w.div_ceil(8);
-        let line = self.offset[key] as usize;
-        let white = line + self.white_delta;
-        Ink {
-            x: x + i32::from(field(2) as i8),
-            y: y + i32::from(field(3) as i8),
-            w: w as i32,
-            h: h as i32,
-            stride,
-            line: &self.raw[line..line + stride * h],
-            white: &self.raw[white..white + stride * h],
-        }
+        let d = self.desc[key];
+        let bh = usize::from(d.bh);
+        let lo = d.line_off as usize;
+        let rows = if d.bw <= 64 {
+            let line = &self.lines_u64[lo..lo + bh];
+            let white = if d.white_off == NO_WHITE {
+                &[]
+            } else {
+                let wo = d.white_off as usize;
+                &self.whites_u64[wo..wo + bh]
+            };
+            InkRows::U64 { line, white }
+        } else {
+            let line = &self.wide_u128[lo..lo + bh];
+            let white = if d.white_off == NO_WHITE {
+                &[]
+            } else {
+                let wo = d.white_off as usize;
+                &self.wide_u128[wo..wo + bh]
+            };
+            InkRows::U128 { line, white }
+        };
+        Ink { x: x + i32::from(d.ox), y: y + i32::from(d.oy), w: i32::from(d.bw), h: i32::from(d.bh), rows }
     }
 }
 
 #[inline(always)]
-fn load_row_u128(bits: &[u8], at: usize, stride: usize) -> u128 {
-    let v = bits[at..at + stride].iter().fold(0u128, |v, &b| (v << 8) | u128::from(b));
-    v << (128 - 8 * stride)
+fn row_u128(rows: &InkRows<'_>, idx: usize) -> (u128, u128) {
+    match rows {
+        InkRows::U64 { line, white } => (
+            u128::from(line[idx]) << 64,
+            if white.is_empty() { 0 } else { u128::from(white[idx]) << 64 },
+        ),
+        InkRows::U128 { line, white } => (line[idx], if white.is_empty() { 0 } else { white[idx] }),
+    }
 }
 
 /// Fast specialized check for `(line_a & white_b) | (line_b & white_a)` inside `clip`.
@@ -160,24 +263,62 @@ pub fn any_order_conflict(
     if x0 >= x1 || y0 >= y1 {
         return false;
     }
-    let cols = (u128::MAX >> (x0 - a.x)) & (u128::MAX << (128 - (x1 - a.x)));
     let shift = b.x - a.x;
+    let ay0 = (y0 - a.y) as usize;
+    let by0 = (y0 - b.y) as usize;
+    let nrows = (y1 - y0) as usize;
+
+    if let (InkRows::U64 { line: al, white: aw }, InkRows::U64 { line: bl, white: bw }) = (&a.rows, &b.rows) {
+        let cols = (u64::MAX >> (x0 - a.x)) & (u64::MAX << (64 - (x1 - a.x)));
+        let al = &al[ay0..ay0 + nrows];
+        let bl = &bl[by0..by0 + nrows];
+        if shift >= 0 {
+            let s = shift as u32;
+            if b_has_white && !a_has_white {
+                let bw = &bw[by0..by0 + nrows];
+                return al.iter().zip(bw).any(|(&la, &wb)| (la & (wb >> s)) & cols != 0);
+            }
+            if a_has_white && !b_has_white {
+                let aw = &aw[ay0..ay0 + nrows];
+                return aw.iter().zip(bl).any(|(&wa, &lb)| (wa & (lb >> s)) & cols != 0);
+            }
+            let aw = &aw[ay0..ay0 + nrows];
+            let bw = &bw[by0..by0 + nrows];
+            for r in 0..nrows {
+                if ((al[r] & (bw[r] >> s)) | (aw[r] & (bl[r] >> s))) & cols != 0 {
+                    return true;
+                }
+            }
+            return false;
+        } else {
+            let s = (-shift) as u32;
+            if b_has_white && !a_has_white {
+                let bw = &bw[by0..by0 + nrows];
+                return al.iter().zip(bw).any(|(&la, &wb)| (la & (wb << s)) & cols != 0);
+            }
+            if a_has_white && !b_has_white {
+                let aw = &aw[ay0..ay0 + nrows];
+                return aw.iter().zip(bl).any(|(&wa, &lb)| (wa & (lb << s)) & cols != 0);
+            }
+            let aw = &aw[ay0..ay0 + nrows];
+            let bw = &bw[by0..by0 + nrows];
+            for r in 0..nrows {
+                if ((al[r] & (bw[r] << s)) | (aw[r] & (bl[r] << s))) & cols != 0 {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    let cols = (u128::MAX >> (x0 - a.x)) & (u128::MAX << (128 - (x1 - a.x)));
     let align = |v: u128| if shift >= 0 { v >> shift } else { v << -shift };
-    let mut ay = (y0 - a.y) as usize * a.stride;
-    let mut by = (y0 - b.y) as usize * b.stride;
-    for _ in y0..y1 {
-        let mut hit = 0u128;
-        if b_has_white {
-            hit |= load_row_u128(a.line, ay, a.stride) & align(load_row_u128(b.white, by, b.stride));
-        }
-        if a_has_white {
-            hit |= load_row_u128(a.white, ay, a.stride) & align(load_row_u128(b.line, by, b.stride));
-        }
-        if (hit & cols) != 0 {
+    for r in 0..nrows {
+        let (la, wa) = row_u128(&a.rows, ay0 + r);
+        let (lb, wb) = row_u128(&b.rows, by0 + r);
+        if ((la & align(wb)) | (wa & align(lb))) & cols != 0 {
             return true;
         }
-        ay += a.stride;
-        by += b.stride;
     }
     false
 }
@@ -195,13 +336,12 @@ pub fn any_pixel(a: &Ink, b: &Ink, clip: (i32, i32, i32, i32), test: impl Fn(u12
     let cols = (u128::MAX >> (x0 - a.x)) & (u128::MAX << (128 - (x1 - a.x)));
     let shift = b.x - a.x;
     let align = |v: u128| if shift >= 0 { v >> shift } else { v << -shift };
-    (y0..y1).any(|y| {
-        let ay = (y - a.y) as usize * a.stride;
-        let by = (y - b.y) as usize * b.stride;
-        let la = load_row_u128(a.line, ay, a.stride);
-        let wa = load_row_u128(a.white, ay, a.stride);
-        let lb = load_row_u128(b.line, by, b.stride);
-        let wb = load_row_u128(b.white, by, b.stride);
+    let ay0 = (y0 - a.y) as usize;
+    let by0 = (y0 - b.y) as usize;
+    let nrows = (y1 - y0) as usize;
+    (0..nrows).any(|r| {
+        let (la, wa) = row_u128(&a.rows, ay0 + r);
+        let (lb, wb) = row_u128(&b.rows, by0 + r);
         test(la, wa, align(lb), align(wb)) & cols != 0
     })
 }

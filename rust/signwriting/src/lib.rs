@@ -11,4 +11,4 @@ pub use canonicalize::{
 };
 pub use formats::{fsw_to_sign, fsw_to_swu, py_space, swu_to_fsw, Placed, Sign};
 pub use glyphs::get_symbol_size;
-pub use tokenizer::{text_to_signs, text_to_tokens, tokens_to_text};
+pub use tokenizer::{for_each_token, text_to_signs, text_to_tokens, tokens_to_text};

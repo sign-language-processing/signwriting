@@ -2,7 +2,31 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::sync::GILOnceCell;
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+
+struct TokCache {
+    boxes: [Py<PyString>; 4],
+    c: [Py<PyString>; 6],
+    r: [Py<PyString>; 16],
+    p: Vec<Py<PyString>>,
+}
+
+static TOK_CACHE: GILOnceCell<TokCache> = GILOnceCell::new();
+
+fn tok_cache(py: Python<'_>) -> &TokCache {
+    TOK_CACHE.get_or_init(py, || {
+        let boxes = ["B", "L", "M", "R"].map(|s| PyString::intern(py, s).unbind());
+        let c = ["c0", "c1", "c2", "c3", "c4", "c5"].map(|s| PyString::intern(py, s).unbind());
+        let r = [
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
+            "r8", "r9", "ra", "rb", "rc", "rd", "re", "rf",
+        ]
+        .map(|s| PyString::intern(py, s).unbind());
+        let p = (0..1000).map(|v| PyString::intern(py, &format!("p{v:03}")).unbind()).collect();
+        TokCache { boxes, c, r, p }
+    })
+}
 
 fn map_err(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -89,8 +113,37 @@ fn text_to_signs(fsw: &str) -> String {
 
 #[pyfunction]
 #[pyo3(signature = (text, box_position = false))]
-fn text_to_tokens(text: &str, box_position: bool) -> Vec<String> {
-    signwriting::text_to_tokens(text, box_position)
+fn text_to_tokens<'py>(py: Python<'py>, text: &str, box_position: bool) -> PyResult<Bound<'py, PyList>> {
+    let cache = tok_cache(py);
+    let out = PyList::empty(py);
+    let mut err: Option<PyErr> = None;
+    signwriting::for_each_token(text, box_position, |tok| {
+        if err.is_some() {
+            return;
+        }
+        let b = tok.as_bytes();
+        let res = match b {
+            [b'B'] => out.append(cache.boxes[0].bind(py)),
+            [b'L'] => out.append(cache.boxes[1].bind(py)),
+            [b'M'] => out.append(cache.boxes[2].bind(py)),
+            [b'R'] => out.append(cache.boxes[3].bind(py)),
+            [b'c', d @ b'0'..=b'5'] => out.append(cache.c[usize::from(d - b'0')].bind(py)),
+            [b'r', d @ b'0'..=b'9'] => out.append(cache.r[usize::from(d - b'0')].bind(py)),
+            [b'r', d @ b'a'..=b'f'] => out.append(cache.r[usize::from(d - b'a' + 10)].bind(py)),
+            [b'p', d0 @ b'0'..=b'9', d1 @ b'0'..=b'9', d2 @ b'0'..=b'9'] => {
+                let idx = usize::from(d0 - b'0') * 100 + usize::from(d1 - b'0') * 10 + usize::from(d2 - b'0');
+                out.append(cache.p[idx].bind(py))
+            }
+            _ => out.append(tok),
+        };
+        if let Err(e) = res {
+            err = Some(e);
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(out)
 }
 
 #[pyfunction]

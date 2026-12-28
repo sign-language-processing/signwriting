@@ -1101,6 +1101,7 @@ use std::sync::OnceLock;
 
 const FACE_BASE_MIN: u32 = 0x2ff;
 const FACE_BASE_MAX: u32 = 0x36c;
+const FACE_GLYPH_MIN: usize = ((FACE_BASE_MIN - 0x100) as usize) * 96; // 49,056
 const FACE_SLOTS: usize = ((FACE_BASE_MAX - FACE_BASE_MIN + 1) as usize) * 96; // 110 * 96 = 10,560
 
 #[inline]
@@ -1123,8 +1124,14 @@ fn face_slot(key: &[u8; 6]) -> Option<usize> {
     Some(((base - FACE_BASE_MIN) * 96 + fill * 16 + rot) as usize)
 }
 
+#[inline(always)]
+fn face_slot_from_glyph(glyph: usize) -> Option<usize> {
+    let slot = glyph.wrapping_sub(FACE_GLYPH_MIN);
+    (slot < FACE_SLOTS).then_some(slot)
+}
+
 struct FaceTables {
-    /// `i16::MAX` sentinel = absent; else index into `HEAD_CIRCLE_OFFSETS`.
+    /// `u16::MAX` sentinel = absent; else index into `HEAD_CIRCLE_OFFSETS`.
     head_idx: Vec<u16>,
     /// `u16::MAX` sentinel = absent; else index into `DECOMPOSITIONS`.
     decomp_idx: Vec<u16>,
@@ -1152,8 +1159,15 @@ fn tables() -> &'static FaceTables {
 }
 
 #[inline]
-pub fn decomposition(key: &[u8; 6]) -> Option<([u8; 6], i32, i32)> {
+pub fn decomposition(key: &[u8; 6]) -> Option<PlacedOffset> {
     let slot = face_slot(key)?;
+    let idx = tables().decomp_idx[slot];
+    (idx != u16::MAX).then(|| DECOMPOSITIONS[usize::from(idx)].1)
+}
+
+#[inline]
+pub fn decomposition_by_glyph(glyph: usize) -> Option<PlacedOffset> {
+    let slot = face_slot_from_glyph(glyph)?;
     let idx = tables().decomp_idx[slot];
     (idx != u16::MAX).then(|| DECOMPOSITIONS[usize::from(idx)].1)
 }
@@ -1166,8 +1180,24 @@ pub fn head_circle_offset(key: &[u8; 6]) -> Option<(i32, i32)> {
 }
 
 #[inline]
-pub fn bare_to_heads(key: &[u8; 6]) -> &'static [([u8; 6], i32, i32)] {
+pub fn head_circle_offset_by_glyph(glyph: usize) -> Option<(i32, i32)> {
+    let slot = face_slot_from_glyph(glyph)?;
+    let idx = tables().head_idx[slot];
+    (idx != u16::MAX).then(|| HEAD_CIRCLE_OFFSETS[usize::from(idx)].1)
+}
+
+#[inline]
+pub fn bare_to_heads(key: &[u8; 6]) -> &'static [PlacedOffset] {
     let Some(slot) = face_slot(key) else {
+        return &[];
+    };
+    let idx = tables().bare_idx[slot];
+    if idx == u16::MAX { &[] } else { BARE_TO_HEADS[usize::from(idx)].1 }
+}
+
+#[inline]
+pub fn bare_to_heads_by_glyph(glyph: usize) -> &'static [PlacedOffset] {
+    let Some(slot) = face_slot_from_glyph(glyph) else {
         return &[];
     };
     let idx = tables().bare_idx[slot];
