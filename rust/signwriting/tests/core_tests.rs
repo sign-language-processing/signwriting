@@ -34,6 +34,19 @@ fn tokenizer_roundtrip_and_prefixes() {
         ]
     );
     assert_eq!(tokens_to_text(&toks.join(" ")), "M123x456S1f720487x492 M124x456S1f210488x493");
+
+    // Malformed token streams: exact 4-pass regex parity when earlier passes glue onto later ones.
+    for (input, expected) in [
+        ("M p500 p500 S100 c0 p500 p500", "M500x500S1000000x500"),
+        ("M p500 p500 S100 c0 c1 r2", "M500x500S100002"),
+        ("M p500 p500 S100 c0 r c1", "M500x500S100010"),
+        ("M p500 p500 S100 r p500 p500", "M500x500S1000500x500"),
+        ("M p500 p500 S100 c0 r p500 p500", "M500x500S1000500x500"),
+        ("M p500 p500 S100 r1 p500 p500", "M500x500S10001500x500"),
+        ("M p500 p500 S100 c01 p500 p500", "M500x500S10000500x500"),
+    ] {
+        assert_eq!(tokens_to_text(input), expected, "{input}");
+    }
 }
 
 #[test]

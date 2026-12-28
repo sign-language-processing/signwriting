@@ -1,6 +1,6 @@
 [package]
 name = "signwriting"
-version = "0.1.24"
+version = "0.1.26"
 edition = "2021"
 description = "Fast pure-Rust core for Formal SignWriting (FSW/SWU parsing, tokenization, and canonicalization)"
 license = "MIT"

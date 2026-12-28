@@ -183,9 +183,9 @@ pub fn tokens_to_text(text: &str) -> String {
                             None
                         };
                         if let Some(r_pos) = r {
-                            // Edge case: if `r(.)` matched `r ` before ` p\d* p\d*`, Pass 1 would have
-                            // already consumed ` p\d* p\d*` before Pass 2 ran; fall back to exact multi-pass.
-                            if s[r_pos + 2] == b' ' && r_pos + 3 < len && s[r_pos + 3] == b'p' {
+                            // If `r(.)` captures a space, Pass 1 may have already consumed a following
+                            // ` p... p...`, or the emitted space may feed Pass 3/4; use exact multi-pass.
+                            if s[r_pos + 2] == b' ' {
                                 return tokens_to_text_multipass(text);
                             }
                             push_byte(&mut out, s[i + 2]);
@@ -193,20 +193,13 @@ pub fn tokens_to_text(text: &str) -> String {
                             i = r_pos + 3;
                             continue;
                         }
-                        // Pass 3: " c(\d)\d?" -> "\1 0" (space dropped in step 5)
-                        push_byte(&mut out, s[i + 2]);
-                        push_byte(&mut out, b'0');
-                        i += 3 + usize::from(digit(i + 3));
-                        continue;
+                        // Unmatched ` c\d` (Pass 3): earlier passes (Pass 1 ` p.. p..` or Pass 2 ` c.. r.`)
+                        // can glue digits directly onto ` c\d`, changing what `\d?` consumes.
+                        return tokens_to_text_multipass(text);
                     }
                     b'r' if any(i + 2) => {
-                        if s[i + 2] == b' ' && i + 3 < len && matches!(s[i + 3], b'p' | b'c' | b'r') {
-                            return tokens_to_text_multipass(text);
-                        }
-                        push_byte(&mut out, b'0');
-                        push_byte(&mut out, s[i + 2]);
-                        i += 3;
-                        continue;
+                        // Unmatched ` r.` (Pass 4) only occurs on malformed streams; use exact multi-pass.
+                        return tokens_to_text_multipass(text);
                     }
                     _ => {}
                 }
