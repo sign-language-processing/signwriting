@@ -14,16 +14,24 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.15.2'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install transliteration build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential default-jdk-headless ant libmecab-dev
 
       - name: Install Requirements
-        run: pip install ".[dev,mouthing,server]"
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        run: pip install -e ".[dev,mouthing,server]"
 
-      - name: Lint Code
+      - name: Lint Rust Code
+        run: cargo clippy -p signwriting --all-targets -- -D warnings
+
+      - name: Lint Python Code
         run: pylint signwriting

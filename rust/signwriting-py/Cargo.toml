@@ -1,0 +1,13 @@
+[package]
+name = "signwriting-py"
+version = "0.1.24"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+signwriting = { path = "../signwriting" }
