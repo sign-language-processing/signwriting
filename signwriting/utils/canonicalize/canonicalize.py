@@ -132,7 +132,11 @@ def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str,
                         best = (head_sym, j)
                     break
         if best is not None:
-            promoted[bi] = (best[0], hx, hy)
+            promoted[bi] = (
+                best[0],
+                hx - _HEAD_CIRCLE_OFFSET[best[0]][0],
+                hy - _HEAD_CIRCLE_OFFSET[best[0]][1],
+            )
             promoted[best[1]] = None
             used_bare.add(best[1])
 

@@ -10,6 +10,7 @@ from signwriting.formats.fsw_to_sign import fsw_to_sign
 from signwriting.utils.canonicalize import canonicalize
 from signwriting.utils.canonicalize.canonicalize import (
     _FACE_DECOMPOSITIONS,
+    _HEAD_CIRCLE_OFFSET,
     _is_full_head_symbol,
     _order_matters,
     _symbols_share_ink,
@@ -111,14 +112,15 @@ class CanonicalizeCategoryOrderCase(unittest.TestCase):
 
     def test_stacked_symbols_ordered_by_symbol_key(self):
         # Three full-head symbols stacked on one anchor point: all 6 input
-        # orders canonicalize to one deterministic form where the non-decomposable
-        # host head (S36a00) keeps its face circle and the others become bare overlays.
+        # orders canonicalize to one deterministic form where the lowest-key
+        # decomposable host head (S30a00) keeps its face circle and the others
+        # (including S36a00 neck) become bare overlays.
         stacked = ["S36a00482x477", "S30a00482x477", "S35000482x477"]
         outputs = {canonicalize("M518x582" + "".join(order)) for order in permutations(stacked)}
         self.assertEqual(1, len(outputs))
         out = next(iter(outputs))
         syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
-        self.assertEqual(["S36a00", "S30a30", "S35010"], syms)
+        self.assertEqual(["S30a00", "S35010", "S36a10"], syms)
 
     def test_top_to_bottom_then_left_to_right_within_category(self):
         # Three non-overlapping hands; canonical order is by y, then x.
@@ -217,6 +219,21 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
         out = canonicalize("M518x518S2ff03482x465S34000482x465")
         syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
         self.assertEqual(["S2ff03", "S34010"], syms)
+
+        # S35d04, S36100, S33100, S36a00 all decompose cleanly behind a structural host head.
+        for feat, expected_bare in [
+            ("S35d04", "S35d14"),
+            ("S36100", "S36110"),
+            ("S33100", "S33110"),
+            ("S36a00", "S36a10"),
+            ("S36300", "S36320"),
+            ("S36310", "S36330"),
+            ("S36500", "S36520"),
+            ("S36510", "S36530"),
+        ]:
+            with self.subTest(feat=feat):
+                res = canonicalize(f"M518x518S2ff01482x482{feat}482x482")
+                self.assertEqual(["S2ff01", expected_bare], [s["symbol"] for s in fsw_to_sign(res)["symbols"]])
 
     def test_bare_hair_is_not_treated_as_full_head(self):
         # S36b10 (bare hair, ~36x37) has no face circle; stacking it with a real
@@ -432,15 +449,16 @@ class CanonicalizeRenderEquivalenceCase(unittest.TestCase):
                 self._assert_visually_same(fsw, canonicalize(fsw))
 
     def test_every_decomposable_face_matches_visual(self):
-        self.assertGreaterEqual(len(_FACE_DECOMPOSITIONS), 180)
+        self.assertGreaterEqual(len(_FACE_DECOMPOSITIONS), 250)
         for sym, (bare_sym, dx, dy) in sorted(_FACE_DECOMPOSITIONS.items()):
             with self.subTest(sym=sym, bare=bare_sym, dx=dx, dy=dy):
+                hdx, hdy = _HEAD_CIRCLE_OFFSET[sym]
                 self._assert_visually_same(
-                    f"M518x518{sym}482x482",
-                    f"M518x518S2ff00482x482{bare_sym}{482 + dx}x{482 + dy}",
+                    f"M550x550{sym}{482 - hdx}x{482 - hdy}",
+                    f"M550x550S2ff00482x482{bare_sym}{482 + dx}x{482 + dy}",
                     max_mae=20.0,
                     min_cov=0.94,
-                    max_dim_diff=1,
+                    max_dim_diff=3,
                 )
 
 

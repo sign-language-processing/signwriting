@@ -1,16 +1,20 @@
-"""Build ``face_decompositions.json`` from ``SuttonSignWritingOneD.ttf``.
+"""Build ``face_decompositions.json`` from ``SuttonSignWritingOneD.ttf`` and ``SuttonSignWritingLine.ttf``.
 
-Reads the TrueType composite glyph table from
-``sign-language-processing/signwriting-fonts`` (``fonts/SuttonSignWritingOneD.ttf``)
-to identify every decomposable full-head facial feature symbol (``S30a..S36c``)
-composed of ``S2ff00`` plus one bare facial marker, then aligns offsets against
-this package's bundled ``SuttonSignWritingLine.ttf``:
+Combines:
+1. Composite glyph pairs from ``sign-language-processing/signwriting-fonts``
+   (``fonts/SuttonSignWritingOneD.ttf``), aligned to this package's bundled
+   ``SuttonSignWritingLine.ttf`` (and verified against sibling bare fills so
+   swapped 1D composites such as ``S36300``/``S36500`` use the matching bare glyph).
+2. Same-base, same-rotation visual matching against ``SuttonSignWritingLine.ttf``
+   for remaining single-bare full-head symbols drawn as simple outlines in the 1D
+   font (such as ``S359..S35d``, ``S35f..S361``, ``S33100``, ``S36a00..S36c00``).
 
-1. ``decompositions``: ``{full_head_sym: [bare_sym, dx, dy]}`` (all full-head
-   symbols in this table have their 36x36 face circle at ``(0, 0)``).
-2. ``head_circles``: ``{sym: [hdx, hdy]}`` for every other face-circle symbol
-   in ``S2ff..S36c`` (excluding bare symbols such as ``S36b10`` that happen to
-   be ~36x36 without a face circle).
+Output sections in ``face_decompositions.json``:
+- ``decompositions``: ``{full_head_sym: [bare_sym, dx, dy]}`` with ``(dx, dy)``
+  relative to the 36x36 face-circle anchor.
+- ``head_circles``: ``{sym: [hdx, hdy]}`` for every non-decomposable face-circle
+  glyph in ``S2ff..S36c`` plus any decomposable head whose circle offset is
+  non-zero (excluding bare ~36x36 glyphs such as ``S36b10``).
 
 Usage:
     python -m signwriting.utils.canonicalize.build_face_decompositions \\
@@ -40,6 +44,9 @@ DEFAULT_OUTPUT = Path(__file__).with_name("face_decompositions.json")
 _FACE_RE = re.compile(r"^S(2ff|3[0-6][0-9a-f])[0-5][0-9a-f]$")
 _FACE_MIN, _FACE_MAX = 0x2ff, 0x36c
 _FACE_FEATURE_MIN = 0x30a
+# S35e (tongue pushing cheek) opens the face circle into a cheek bulge, so
+# overlaying S2ff00 + bare S35e2x/3x draws a closed rim across the bulge.
+_NON_COMPOSABLE_BASES = frozenset({0x35e})
 _UNITS_PER_PIXEL = 10.0
 _PAD = 6  # keeps negative font bearings (e.g. top=-1 on S2ff00) unclipped
 _INK_THRESHOLD = 56
@@ -57,62 +64,104 @@ def _render_line_gray(symbol: str) -> np.ndarray:
     return np.array(img, dtype=np.float32)
 
 
-def _refine_bare_offset(  # pylint: disable=too-many-locals
+def _symbol_exists(symbol: str) -> bool:
+    try:
+        w, h = get_symbol_size(symbol)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return False
+    return w > 0 and h > 0 and bool((_render_line_gray(symbol) >= _INK_THRESHOLD).any())
+
+
+def _compose_and_score(  # pylint: disable=too-many-locals
+    full_c: np.ndarray, head_c: np.ndarray, bare_g: np.ndarray, dx: int, dy: int
+) -> Tuple[float, np.ndarray, np.ndarray]:
+    ch, cw = full_c.shape
+    bh, bw = bare_g.shape
+    h = max(ch, bh + max(0, dy))
+    w = max(cw, bw + max(0, dx))
+    c1 = np.zeros((h, w), dtype=np.float32)
+    c2 = np.zeros((h, w), dtype=np.float32)
+    c1[:ch, :cw] = full_c
+    c2[:ch, :cw] = head_c
+    y0, x0 = max(0, dy), max(0, dx)
+    sy0, sx0 = max(0, -dy), max(0, -dx)
+    rh = min(bh - sy0, h - y0)
+    rw = min(bw - sx0, w - x0)
+    if rh > 0 and rw > 0:
+        c2[y0:y0 + rh, x0:x0 + rw] = np.maximum(c2[y0:y0 + rh, x0:x0 + rw], bare_g[sy0:sy0 + rh, sx0:sx0 + rw])
+    return float(np.abs(c1 - c2).mean()), c1, c2
+
+
+def _coverage(c1: np.ndarray, c2: np.ndarray) -> float:
+    """Return minimum 1-px-tolerant bidirectional ink coverage."""
+    m1 = c1 >= _INK_THRESHOLD
+    m2 = c2 >= _INK_THRESHOLD
+    d1 = np.array(Image.fromarray(m1.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(3))) > 0
+    d2 = np.array(Image.fromarray(m2.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(3))) > 0
+    return min(
+        float((m1 & d2).sum()) / max(1, int(m1.sum())),
+        float((m2 & d1).sum()) / max(1, int(m2.sum())),
+    )
+
+
+def _align_head_canvas(  # pylint: disable=too-many-locals
+    full_g: np.ndarray, head_g: np.ndarray, hdx: int, hdy: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    fh, fw = full_g.shape
+    hh, hw = head_g.shape
+    ch, cw = max(fh, hh + max(0, hdy)), max(fw, hw + max(0, hdx))
+    full_c = np.zeros((ch, cw), dtype=np.float32)
+    head_c = np.zeros((ch, cw), dtype=np.float32)
+    full_c[:fh, :fw] = full_g
+    hy0, hx0 = max(0, hdy), max(0, hdx)
+    sy0, sx0 = max(0, -hdy), max(0, -hdx)
+    rh, rw = min(hh - sy0, ch - hy0), min(hw - sx0, cw - hx0)
+    if rh > 0 and rw > 0:
+        head_c[hy0:hy0 + rh, hx0:hx0 + rw] = head_g[sy0:sy0 + rh, sx0:sx0 + rw]
+    return full_c, head_c
+
+
+def _refine_bare_offset(
     full_g: np.ndarray, head_g: np.ndarray, bare_g: np.ndarray, dx0: int, dy0: int
-) -> Tuple[int, int]:
+) -> Tuple[float, int, int]:
     """Refine a 1D-font ``(dx, dy)`` within +/-2 px against ``SuttonSignWritingLine``."""
+    full_c, head_c = _align_head_canvas(full_g, head_g, 0, 0)
     best = None
     for ddy in range(-2, 3):
         for ddx in range(-2, 3):
-            dx, dy = dx0 + ddx, dy0 + ddy
-            h = max(full_g.shape[0], head_g.shape[0], bare_g.shape[0] + max(0, dy))
-            w = max(full_g.shape[1], head_g.shape[1], bare_g.shape[1] + max(0, dx))
-            c1 = np.zeros((h, w), dtype=np.float32)
-            c2 = np.zeros((h, w), dtype=np.float32)
-            c1[:full_g.shape[0], :full_g.shape[1]] = full_g
-            c2[:head_g.shape[0], :head_g.shape[1]] = head_g
-            y0, x0 = max(0, dy), max(0, dx)
-            by0, bx0 = max(0, -dy), max(0, -dx)
-            bh = min(bare_g.shape[0] - by0, h - y0)
-            bw = min(bare_g.shape[1] - bx0, w - x0)
-            if bh > 0 and bw > 0:
-                c2[y0:y0 + bh, x0:x0 + bw] = np.maximum(
-                    c2[y0:y0 + bh, x0:x0 + bw], bare_g[by0:by0 + bh, bx0:bx0 + bw]
-                )
-            score = (round(float(np.abs(c1 - c2).mean()), 3), abs(ddx) + abs(ddy))
+            mae, _, _ = _compose_and_score(full_c, head_c, bare_g, dx0 + ddx, dy0 + ddy)
+            score = (round(mae, 3), abs(ddx) + abs(ddy))
             if best is None or score < best[0]:
-                best = (score, dx, dy)
-    return best[1], best[2]
+                best = (score, mae, dx0 + ddx, dy0 + ddy)
+    return best[1], best[2], best[3]
 
 
-def _extract_decompositions(glyf, head_g: np.ndarray) -> Dict[str, List]:
-    """Read ``S30a..S36c`` -> ``[bare_symbol, dx, dy]`` from 1D composites and align to 2D line font."""
-    head = glyf["S2ff00"]
-    decompositions: Dict[str, List] = {}
+def _match_bare_in_line_font(  # pylint: disable=too-many-locals
+    full_sym: str, hdx: int, hdy: int, bare_syms: List[str], head_g: np.ndarray
+) -> Optional[Tuple[float, float, str, int, int]]:
+    """Find the best matching bare symbol and circle-relative ``(dx, dy)`` in ``SuttonSignWritingLine``."""
+    full_c, head_c = _align_head_canvas(_render_line_gray(full_sym), head_g, hdx, hdy)
+    res_pts = np.argwhere(np.maximum(0.0, full_c - head_c) >= 100)
+    if len(res_pts) == 0:
+        return None
+    ry_min, rx_min = int(res_pts[:, 0].min()) - _PAD, int(res_pts[:, 1].min()) - _PAD
 
-    for gname in sorted(glyf.keys()):
-        if not _FACE_RE.match(gname) or int(gname[1:4], 16) < _FACE_FEATURE_MIN:
+    best = None
+    for bsym in bare_syms:
+        bare_g = _render_line_gray(bsym)
+        b_pts = np.argwhere(bare_g >= 100)
+        if len(b_pts) == 0:
             continue
-        glyph = glyf[gname]
-        if not glyph.isComposite():
-            continue
-        head_comps = [c for c in glyph.components if c.glyphName == "S2ff00"]
-        other_comps = [c for c in glyph.components if c.glyphName != "S2ff00"]
-        if len(head_comps) != 1 or len(other_comps) != 1:
-            continue
-        bare_comp = other_comps[0]
-        if getattr(bare_comp, "transform", None) is not None or not _FACE_RE.match(bare_comp.glyphName):
-            continue
-        bare_glyph = glyf[bare_comp.glyphName]
-        h_comp = head_comps[0]
-        dx1d = round(((bare_glyph.xMin + bare_comp.x) - (head.xMin + h_comp.x)) / _UNITS_PER_PIXEL)
-        dy1d = round(((head.yMax + h_comp.y) - (bare_glyph.yMax + bare_comp.y)) / _UNITS_PER_PIXEL)
-        dx, dy = _refine_bare_offset(
-            _render_line_gray(gname), head_g, _render_line_gray(bare_comp.glyphName), dx1d, dy1d
-        )
-        decompositions[gname] = [bare_comp.glyphName, dx, dy]
-
-    return decompositions
+        dx0 = rx_min - (int(b_pts[:, 1].min()) - _PAD)
+        dy0 = ry_min - (int(b_pts[:, 0].min()) - _PAD)
+        for dy in range(dy0 - 6, dy0 + 7):
+            for dx in range(dx0 - 6, dx0 + 7):
+                mae, c1, c2 = _compose_and_score(full_c, head_c, bare_g, dx, dy)
+                if best is None or mae < best[0]:
+                    best = (mae, bsym, dx - hdx, dy - hdy, c1, c2)
+    if best is None:
+        return None
+    return best[0], _coverage(best[4], best[5]), best[1], best[2], best[3]
 
 
 def _find_head_circle(  # pylint: disable=too-many-locals
@@ -151,28 +200,83 @@ def _find_head_circle(  # pylint: disable=too-many-locals
     return cands[0][3], cands[0][4]
 
 
-def _extract_head_circles(decompositions: Dict[str, List], head_g: np.ndarray) -> Dict[str, List[int]]:
-    """Locate the ``S2ff00`` face circle in every non-decomposable ``S2ff..S36c`` head glyph."""
+def _extract_all_head_circles(head_g: np.ndarray) -> Dict[str, Tuple[int, int]]:
+    """Locate the ``S2ff00`` face circle in every ``S2ff..S36c`` head glyph."""
     head_pts = np.argwhere(head_g >= _INK_THRESHOLD)
     hy_pts = head_pts[:, 0] - _PAD
     hx_pts = head_pts[:, 1] - _PAD
     head_vals = head_g[head_pts[:, 0], head_pts[:, 1]]
-    head_circles: Dict[str, List[int]] = {}
+    circles: Dict[str, Tuple[int, int]] = {}
 
     for base in range(_FACE_MIN, _FACE_MAX + 1):
         for fill in range(6):
             for rot in range(16):
                 sym = f"S{base:03x}{fill}{rot:x}"
                 off = _find_head_circle(sym, hx_pts, hy_pts, head_vals)
-                if off is None:
-                    continue
-                if sym in decompositions:
-                    if off != (0, 0):
-                        raise ValueError(f"Expected (0, 0) circle offset for decomposable {sym}, got {off}")
-                else:
-                    head_circles[sym] = [off[0], off[1]]
+                if off is not None:
+                    circles[sym] = off
+    return circles
 
-    return head_circles
+
+def _same_base_bare(sym: str, all_circles: Dict[str, Tuple[int, int]]) -> List[str]:
+    base_prefix, rot = sym[:4], sym[5]
+    return [
+        f"{base_prefix}{f}{rot}"
+        for f in range(6)
+        if f"{base_prefix}{f}{rot}" not in all_circles and _symbol_exists(f"{base_prefix}{f}{rot}")
+    ]
+
+
+def _extract_decompositions(  # pylint: disable=too-many-locals
+    glyf, all_circles: Dict[str, Tuple[int, int]], head_g: np.ndarray
+) -> Dict[str, List]:
+    """Build ``S30a..S36c`` -> ``[bare_symbol, dx, dy]`` from 1D composites plus 2D line matching."""
+    head = glyf["S2ff00"]
+    decompositions: Dict[str, List] = {}
+
+    # 1. Authoritative composite pairs from SuttonSignWritingOneD.ttf, verified against Line.ttf.
+    for gname in sorted(glyf.keys()):
+        if not _FACE_RE.match(gname) or int(gname[1:4], 16) < _FACE_FEATURE_MIN:
+            continue
+        glyph = glyf[gname]
+        if not glyph.isComposite():
+            continue
+        head_comps = [c for c in glyph.components if c.glyphName == "S2ff00"]
+        other_comps = [c for c in glyph.components if c.glyphName != "S2ff00"]
+        if len(head_comps) != 1 or len(other_comps) != 1:
+            continue
+        bare_comp = other_comps[0]
+        if getattr(bare_comp, "transform", None) is not None or not _FACE_RE.match(bare_comp.glyphName):
+            continue
+        bare_glyph = glyf[bare_comp.glyphName]
+        h_comp = head_comps[0]
+        dx1d = round(((bare_glyph.xMin + bare_comp.x) - (head.xMin + h_comp.x)) / _UNITS_PER_PIXEL)
+        dy1d = round(((head.yMax + h_comp.y) - (bare_glyph.yMax + bare_comp.y)) / _UNITS_PER_PIXEL)
+        mae_1d, dx, dy = _refine_bare_offset(
+            _render_line_gray(gname), head_g, _render_line_gray(bare_comp.glyphName), dx1d, dy1d
+        )
+        bare_name = bare_comp.glyphName
+        # Catch swapped sibling bare fills in the 1D font (e.g. S36300/S36500).
+        siblings = _same_base_bare(gname, all_circles)
+        if len(siblings) >= 2:
+            matched = _match_bare_in_line_font(gname, 0, 0, siblings, head_g)
+            if matched is not None and matched[2] != bare_name and matched[1] >= 0.99 and matched[0] + 1.5 < mae_1d:
+                bare_name, dx, dy = matched[2], matched[3], matched[4]
+        decompositions[gname] = [bare_name, dx, dy]
+
+    # 2. Fill in remaining single-bare S30a..S36c heads drawn as simple outlines in the 1D font.
+    for sym, (hdx, hdy) in sorted(all_circles.items()):
+        base = int(sym[1:4], 16)
+        if base < _FACE_FEATURE_MIN or base in _NON_COMPOSABLE_BASES or sym in decompositions:
+            continue
+        bare_cands = _same_base_bare(sym, all_circles)
+        if not bare_cands:
+            continue
+        matched = _match_bare_in_line_font(sym, hdx, hdy, bare_cands, head_g)
+        if matched is not None and matched[1] >= 0.95 and matched[0] <= 10.0:
+            decompositions[sym] = [matched[2], matched[3], matched[4]]
+
+    return decompositions
 
 
 def _format_json(data: dict) -> str:
@@ -197,8 +301,14 @@ def _format_json(data: dict) -> str:
 def build_face_decompositions(font_1d_path: Path, output_path: Path = DEFAULT_OUTPUT) -> dict:
     glyf = TTFont(str(font_1d_path))["glyf"]
     head_g = _render_line_gray("S2ff00")
-    decompositions = _extract_decompositions(glyf, head_g)
-    head_circles = _extract_head_circles(decompositions, head_g)
+    all_circles = _extract_all_head_circles(head_g)
+    decompositions = _extract_decompositions(glyf, all_circles, head_g)
+    # Keep every non-decomposable head circle plus any decomposable head whose circle offset != (0, 0).
+    head_circles = {
+        sym: [off[0], off[1]]
+        for sym, off in all_circles.items()
+        if sym not in decompositions or off != (0, 0)
+    }
     data = {
         "source": "sign-language-processing/signwriting-fonts fonts/SuttonSignWritingOneD.ttf",
         "decompositions": decompositions,
@@ -225,7 +335,7 @@ def main():
 
     print(
         f"Wrote {args.output}: {len(data['decompositions'])} decompositions, "
-        f"{len(data['head_circles'])} other head circles"
+        f"{len(data['head_circles'])} head_circles entries"
     )
 
 
