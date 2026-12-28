@@ -35,11 +35,12 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
      (connected components, so grouping is permutation-invariant and
      idempotent). Drop any redundant plain `S2ff00`, deduplicate identical
      co-located heads, keep one deterministic host head — giving precedence to
-     structural/directional heads (`S2ff` non-blank, head rims `S300`, head
-     movement `S301-S306`, face direction `S307-S309`), then non-decomposable
-     feature heads (such as `S36a00` or `S33000`), else lowest symbol key — and
-     rewrite the remaining co-located decomposable feature heads to their bare
-     overlay at `(hx + dx, hy + dy)`.
+     non-decomposable full heads (`S2ff` non-blank, head rims `S300`,
+     tilted/open-top `S301-S303`, `S306`, `S31700`, `S32a00`, `S33000`,
+     `S35e`), then decomposable structural/directional heads (`S3010x-S3090x`),
+     else lowest-key decomposable feature head (`S30a-S36c`) — and rewrite all
+     other co-located decomposable heads to their bare overlay at
+     `(hx + dx, hy + dy)`.
    - When a standalone `S2ff00` has bare feature marker(s) at their canonical
      placement (`±1 px`), promote the lowest-key matching marker into its
      full-head symbol and drop `S2ff00`; custom-shifted bare markers and

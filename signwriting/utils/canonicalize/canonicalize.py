@@ -89,12 +89,13 @@ def _category_rank(base: int) -> int:
 
 def _host_priority(symbol: str) -> Tuple[int, str]:
     """Deterministic host-head precedence when multiple heads share a circle:
-    1. Structural / directional head symbols (``S2ff`` non-blank, ``S300..S309``)
-    2. Non-decomposable feature heads (e.g. ``S36a00``, ``S33000``, ``S31700``)
+    1. Non-decomposable full heads (``S2ff`` non-blank, ``S300`` rims, tilted/open-top
+       ``S301..S303``, ``S306``, ``S31700``, ``S32a00``, ``S33000``, ``S35e``, etc.)
+    2. Decomposable structural/directional heads (``S3010x..S3090x``)
     3. Decomposable feature heads (``S30a..S36c``), lowest symbol key first."""
-    if int(symbol[1:4], 16) <= _HEAD_SHAPE_MAX:
-        return (0, symbol)
     if symbol not in _FACE_DECOMPOSITIONS:
+        return (0, symbol)
+    if int(symbol[1:4], 16) <= _HEAD_SHAPE_MAX:
         return (1, symbol)
     return (2, symbol)
 

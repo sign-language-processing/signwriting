@@ -44,9 +44,9 @@ DEFAULT_OUTPUT = Path(__file__).with_name("face_decompositions.json")
 _FACE_RE = re.compile(r"^S(2ff|3[0-6][0-9a-f])[0-5][0-9a-f]$")
 _FACE_MIN, _FACE_MAX = 0x2ff, 0x36c
 _FACE_FEATURE_MIN = 0x30a
-# S35e (tongue pushing cheek) opens the face circle into a cheek bulge, so
-# overlaying S2ff00 + bare S35e2x/3x draws a closed rim across the bulge.
-_NON_COMPOSABLE_BASES = frozenset({0x35e})
+# S2ff/S300 have no bare overlays; S306 (spin ring) and S35e (cheek bulge)
+# open/deform the face circle, so S2ff00 + bare draws a closed rim across them.
+_NON_COMPOSABLE_BASES = frozenset({0x2ff, 0x300, 0x306, 0x35e})
 _UNITS_PER_PIXEL = 10.0
 _PAD = 6  # keeps negative font bearings (e.g. top=-1 on S2ff00) unclipped
 _INK_THRESHOLD = 56
@@ -154,8 +154,8 @@ def _match_bare_in_line_font(  # pylint: disable=too-many-locals
             continue
         dx0 = rx_min - (int(b_pts[:, 1].min()) - _PAD)
         dy0 = ry_min - (int(b_pts[:, 0].min()) - _PAD)
-        for dy in range(dy0 - 6, dy0 + 7):
-            for dx in range(dx0 - 6, dx0 + 7):
+        for dy in range(dy0 - 8, dy0 + 9):
+            for dx in range(dx0 - 8, dx0 + 9):
                 mae, c1, c2 = _compose_and_score(full_c, head_c, bare_g, dx, dy)
                 if best is None or mae < best[0]:
                     best = (mae, bsym, dx - hdx, dy - hdy, c1, c2)
@@ -264,16 +264,17 @@ def _extract_decompositions(  # pylint: disable=too-many-locals
                 bare_name, dx, dy = matched[2], matched[3], matched[4]
         decompositions[gname] = [bare_name, dx, dy]
 
-    # 2. Fill in remaining single-bare S30a..S36c heads drawn as simple outlines in the 1D font.
+    # 2. Fill in remaining single-bare S301..S36c heads (directional heads such as
+    # S3010x..S3090x and simple-outline feature heads such as S359..S361, S36a..S36c).
     for sym, (hdx, hdy) in sorted(all_circles.items()):
         base = int(sym[1:4], 16)
-        if base < _FACE_FEATURE_MIN or base in _NON_COMPOSABLE_BASES or sym in decompositions:
+        if base in _NON_COMPOSABLE_BASES or sym in decompositions:
             continue
         bare_cands = _same_base_bare(sym, all_circles)
         if not bare_cands:
             continue
         matched = _match_bare_in_line_font(sym, hdx, hdy, bare_cands, head_g)
-        if matched is not None and matched[1] >= 0.95 and matched[0] <= 10.0:
+        if matched is not None and matched[1] >= 0.94 and matched[0] <= 13.5:
             decompositions[sym] = [matched[2], matched[3], matched[4]]
 
     return decompositions
