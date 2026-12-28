@@ -52,6 +52,7 @@ _BITREV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 
 # (width, height, cat_rank, is_hcenter, is_vcenter, black_rows, white_rows, ink_rows, has_white)
 _SymbolInfo = Tuple[int, int, int, bool, bool, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], bool]
+_Provenance = List[Optional[Tuple[Tuple[str, int, int], ...]]]
 _SYMBOL_CACHE: Dict[str, _SymbolInfo] = {}
 
 # Precomputed face composition table built via build_face_decompositions.py.
@@ -103,46 +104,83 @@ def _host_priority(symbol: str) -> Tuple[int, str]:
 def _apply_rewrites(
     matches: List[Tuple[str, int, int]],
     rewritten: Dict[int, Optional[Tuple[str, int, int]]],
-) -> List[Tuple[str, int, int]]:
+    provenance: _Provenance,
+    rewritten_prov: Dict[int, Tuple[Tuple[str, int, int], ...]],
+) -> Tuple[List[Tuple[str, int, int]], _Provenance]:
     out: List[Tuple[str, int, int]] = []
+    out_prov: _Provenance = []
     for idx, item in enumerate(matches):
         if idx in rewritten:
             rep = rewritten[idx]
             if rep is not None:
                 out.append(rep)
+                out_prov.append(rewritten_prov[idx])
         else:
             out.append(item)
-    return out
+            out_prov.append(provenance[idx])
+    return out, out_prov
 
 
-def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
+def _promotion_slot(matches: List[Tuple[str, int, int]], bi: int, j: int) -> Optional[int]:
+    """Choose the index (``bi`` or ``j``) for promoting ``S2ff00`` + bare
+    marker without crossing any intervening z-order constraint, or ``None`` if
+    an intervening symbol is constrained against both."""
+    lo, hi = (bi, j) if bi < j else (j, bi)
+    if hi - lo <= 1:
+        return bi
+    blank = matches[bi]
+    bare = matches[j]
+    blank_info = _get_symbol_info("S2ff00")
+    bare_info = _get_symbol_info(bare[0])
+    blank_blocked = False
+    bare_blocked = False
+    for k in matches[lo + 1:hi]:
+        kinfo = _get_symbol_info(k[0])
+        blank_blocked = blank_blocked or _glyphs_order_matters(blank[1], blank[2], blank_info, k[1], k[2], kinfo)
+        bare_blocked = bare_blocked or _glyphs_order_matters(bare[1], bare[2], bare_info, k[1], k[2], kinfo)
+        if blank_blocked and bare_blocked:
+            return None
+    return j if bare_blocked else bi
+
+
+def _promote_blank_heads(  # pylint: disable=too-many-locals
+    matches: List[Tuple[str, int, int]],
+    provenance: Optional[_Provenance],
+) -> Tuple[List[Tuple[str, int, int]], Optional[_Provenance]]:
     """Promote a standalone ``S2ff00`` plus a bare marker at its canonical
     placement into a single full-head symbol."""
     blank_heads = sorted(
         ((hy, hx, bi) for bi, (sym, hx, hy) in enumerate(matches) if sym == "S2ff00")
     )
     promoted: Dict[int, Optional[Tuple[str, int, int]]] = {}
+    promoted_prov: Dict[int, Tuple[Tuple[str, int, int], ...]] = {}
     used_bare = set()
     for hy, hx, bi in blank_heads:
-        best: Optional[Tuple[str, int, int, int]] = None
+        best: Optional[Tuple[str, int, int, int, int]] = None
         for j, (bsym, bx, by) in enumerate(matches):
             if j == bi or j in used_bare:
                 continue
             for head_sym, dx, dy in _BARE_TO_HEADS.get(bsym, ()):
                 if abs((hx + dx) - bx) <= _PROMOTE_TOLERANCE_PX and abs((hy + dy) - by) <= _PROMOTE_TOLERANCE_PX:
-                    if best is None or (head_sym, by, bx, j) < best:
-                        best = (head_sym, by, bx, j)
+                    slot = _promotion_slot(matches, bi, j)
+                    if slot is not None and (best is None or (head_sym, by, bx, j, slot) < best):
+                        best = (head_sym, by, bx, j, slot)
                     break
         if best is not None:
-            promoted[bi] = (
-                best[0],
-                hx - _HEAD_CIRCLE_OFFSET[best[0]][0],
-                hy - _HEAD_CIRCLE_OFFSET[best[0]][1],
-            )
-            promoted[best[3]] = None
-            used_bare.add(best[3])
+            head_sym, _, _, j, slot = best
+            other = j if slot == bi else bi
+            hdx, hdy = _HEAD_CIRCLE_OFFSET[head_sym]
+            promoted[slot] = (head_sym, hx - hdx, hy - hdy)
+            promoted[other] = None
+            pi = provenance[bi] if (provenance is not None and provenance[bi] is not None) else (matches[bi],)
+            pj = provenance[j] if (provenance is not None and provenance[j] is not None) else (matches[j],)
+            promoted_prov[slot] = pi + pj
+            used_bare.add(j)
 
-    return _apply_rewrites(matches, promoted) if promoted else matches
+    if not promoted:
+        return matches, provenance
+    base_prov: _Provenance = provenance if provenance is not None else [None] * len(matches)
+    return _apply_rewrites(matches, promoted, base_prov, promoted_prov)
 
 
 def _anchor_components(nodes, x_idx: int, y_idx: int, min_size: int = 1):
@@ -203,11 +241,13 @@ def _rewrite_head_group(
             rewritten[idx] = (dec[0], hx + dec[1], hy + dec[2])
 
 
-def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
+def _normalize_colocated_faces(
+    matches: List[Tuple[str, int, int]],
+) -> Tuple[List[Tuple[str, int, int]], Optional[_Provenance]]:
     """Normalize facial markers sharing the same head placement so each head
     carries one full-head symbol followed by bare feature overlays."""
     if len(matches) < 2:
-        return matches
+        return matches, None
 
     heads: List[Tuple[int, str, int, int, int, int]] = []
     has_blank = False
@@ -220,16 +260,18 @@ def _normalize_colocated_faces(matches: List[Tuple[str, int, int]]) -> List[Tupl
                 has_blank = True
 
     if len(heads) < 2 and not has_blank:
-        return matches
+        return matches, None
 
     rewritten: Dict[int, Optional[Tuple[str, int, int]]] = {}
     if len(heads) >= 2:
         for comp in _anchor_components(heads, 4, 5, min_size=2):
             _rewrite_head_group(comp, rewritten)
 
+    provenance: Optional[_Provenance] = None
     if rewritten:
-        matches = _apply_rewrites(matches, rewritten)
-    return _promote_blank_heads(matches) if has_blank else matches
+        rewritten_prov = {idx: (matches[idx],) for idx, rep in rewritten.items() if rep is not None}
+        matches, provenance = _apply_rewrites(matches, rewritten, [None] * len(matches), rewritten_prov)
+    return _promote_blank_heads(matches, provenance) if has_blank else (matches, provenance)
 
 
 def _bitmap_rows(image: Image.Image, width: int, height: int) -> Tuple[int, ...]:
@@ -388,6 +430,29 @@ def _glyphs_order_matters(
     return False
 
 
+def _raw_pair_order_matters(
+    item_i,
+    prov_i: Optional[Tuple[Tuple[str, int, int], ...]],
+    item_j,
+    prov_j: Optional[Tuple[Tuple[str, int, int], ...]],
+) -> bool:
+    """True if any pre-rewrite symbol pair corresponding to ``(item_i, item_j)``
+    had a visible draw-order dependency, preventing 1-px glyph outline
+    differences introduced by face normalization from inventing spurious
+    z-order constraints."""
+    if prov_i is None and prov_j is None:
+        return True
+    raw_i = prov_i if prov_i is not None else ((item_i[3], item_i[2], item_i[1]),)
+    raw_j = prov_j if prov_j is not None else ((item_j[3], item_j[2], item_j[1]),)
+    for sa, ax, ay in raw_i:
+        ga = _get_symbol_info(sa)
+        for sb, bx, by in raw_j:
+            gb = _get_symbol_info(sb)
+            if (ga[8] or gb[8]) and _glyphs_order_matters(ax, ay, ga, bx, by, gb):
+                return True
+    return False
+
+
 def _order_matters(a: SignSymbol, b: SignSymbol) -> bool:
     """True if the draw order of two symbols affects the rendered image.
 
@@ -450,7 +515,7 @@ def _canonicalize_sign(fsw: str) -> str:
         box_match = _BOX_RE.search(fsw)
         box_symbol = box_match.group(1) if box_match is not None else "M"
 
-    matches = _normalize_colocated_faces([(sym, int(sx_s), int(sy_s)) for sym, sx_s, sy_s in raw_matches])
+    matches, provenance = _normalize_colocated_faces([(sym, int(sx_s), int(sy_s)) for sym, sx_s, sy_s in raw_matches])
 
     cache_get = _SYMBOL_CACHE.get
     n = len(matches)
@@ -513,11 +578,14 @@ def _canonicalize_sign(fsw: str) -> str:
                     tj = items[j]
                     if axi < tj[4] and tj[2] < ari and ayi < tj[5] and tj[1] < abi:
                         if (a_has_white or tj[6][8]) and _glyphs_order_matters(axi, ayi, gi, tj[2], tj[1], tj[6]):
-                            if successors is None:
-                                successors = [[] for _ in range(n)]
-                                indegree = [0] * n
-                            successors[i].append(j)
-                            indegree[j] += 1
+                            if provenance is None or _raw_pair_order_matters(
+                                items[i], provenance[i], tj, provenance[j]
+                            ):
+                                if successors is None:
+                                    successors = [[] for _ in range(n)]
+                                    indegree = [0] * n
+                                successors[i].append(j)
+                                indegree[j] += 1
 
         face_keys = _face_sort_keys(items) if face_count >= 2 else None
         if successors is None:

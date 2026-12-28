@@ -317,6 +317,45 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
                 rng.shuffle(shuffled)
                 self.assertEqual(expected, canonicalize("M560x560" + "".join(shuffled)))
 
+    def test_blank_head_promotion_preserves_intervening_z_order(self):
+        # S20e00 overlaps the bare nose S33110 (order-sensitive), not the blank
+        # head S2ff00. Moving S2ff00 to the other side of S20e00 is a legal
+        # z-order permutation and must canonicalize identically.
+        before = canonicalize("M550x550S2ff00482x483S33110499x494S20e00494x497")
+        moved = canonicalize("M550x550S33110499x494S20e00494x497S2ff00482x483")
+        self.assertEqual(before, moved)
+        self.assertEqual(["S33100", "S20e00"], [s["symbol"] for s in fsw_to_sign(before)["symbols"]])
+
+        # Conversely, when S20e00 is drawn underneath S33110 (S20e00 -> S33110),
+        # promoting S2ff00 + S33110 must keep S33100 after S20e00 rather than
+        # teleporting the nose behind the contact marker.
+        above = canonicalize("M550x550S2ff00482x483S20e00494x497S33110499x494")
+        self.assertEqual(["S20e00", "S33100"], [s["symbol"] for s in fsw_to_sign(above)["symbols"]])
+        self.assertEqual(above, canonicalize(above))
+
+    def test_blank_head_promotion_skipped_when_sandwiched_in_z_order(self):
+        # An opaque hand touching S2ff00 and a contact marker touching S33110
+        # sandwich an intervening z-order boundary between the circle and the
+        # bare feature; merging them would flip one of those overlaps.
+        fsw = "M550x550S2ff00482x483S14c02483x507S20e00494x497S33110499x494"
+        out = canonicalize(fsw)
+        syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
+        self.assertIn("S2ff00", syms)
+        self.assertIn("S33110", syms)
+        self.assertLess(syms.index("S2ff00"), syms.index("S14c02"))
+        self.assertLess(syms.index("S20e00"), syms.index("S33110"))
+        self.assertEqual(out, canonicalize(out))
+
+    def test_face_rewrite_does_not_invent_spurious_z_order_constraints(self):
+        # S36a00 and S20e00 do not conflict in 1-bit rendering, so their input
+        # order is invisible. Decomposing S36a00 -> S36a10 must not lock a
+        # non-canonical order from a 1-px glyph outline graze.
+        a = canonicalize("M550x550S30f00482x477S36a00482x477S20e00496x514")
+        b = canonicalize("M550x550S20e00496x514S30f00482x477S36a00482x477")
+        self.assertEqual(a, b)
+        self.assertEqual(["S30f00", "S36a10", "S20e00"], [s["symbol"] for s in fsw_to_sign(a)["symbols"]])
+        self.assertEqual(a, canonicalize(a))
+
 
 class CanonicalizeBoxCase(unittest.TestCase):
 
