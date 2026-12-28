@@ -164,6 +164,15 @@ class CanonicalizeFaceMarkersCase(unittest.TestCase):
         syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
         self.assertEqual(["S2ff00", "S35010"], syms)
 
+    def test_blank_head_promotion_is_permutation_invariant(self):
+        # Two S2ff00 heads or two nearby bare markers within +/-1 px must promote
+        # identically regardless of input symbol order (e.g. after shuffling).
+        tokens = ["S2ff00482x482", "S35010495x506", "S35010495x507"]
+        outputs = {canonicalize("M550x550" + "".join(p)) for p in permutations(tokens)}
+        self.assertEqual(1, len(outputs))
+        out = next(iter(outputs))
+        self.assertEqual(out, canonicalize(out))
+
     def test_multi_head_finishes_each_head_before_next(self):
         # Vertical snowman: each head's circle and its own bare markers finish
         # before the next head begins, in strict top-to-bottom order.

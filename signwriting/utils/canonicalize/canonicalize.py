@@ -118,19 +118,20 @@ def _apply_rewrites(
 def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
     """Promote a standalone ``S2ff00`` plus a bare marker at its canonical
     placement into a single full-head symbol."""
+    blank_heads = sorted(
+        ((hy, hx, bi) for bi, (sym, hx, hy) in enumerate(matches) if sym == "S2ff00")
+    )
     promoted: Dict[int, Optional[Tuple[str, int, int]]] = {}
     used_bare = set()
-    for bi, (sym, hx, hy) in enumerate(matches):
-        if sym != "S2ff00":
-            continue
-        best: Optional[Tuple[str, int]] = None
+    for hy, hx, bi in blank_heads:
+        best: Optional[Tuple[str, int, int, int]] = None
         for j, (bsym, bx, by) in enumerate(matches):
             if j == bi or j in used_bare:
                 continue
             for head_sym, dx, dy in _BARE_TO_HEADS.get(bsym, ()):
                 if abs((hx + dx) - bx) <= _PROMOTE_TOLERANCE_PX and abs((hy + dy) - by) <= _PROMOTE_TOLERANCE_PX:
-                    if best is None or (head_sym, j) < best:
-                        best = (head_sym, j)
+                    if best is None or (head_sym, by, bx, j) < best:
+                        best = (head_sym, by, bx, j)
                     break
         if best is not None:
             promoted[bi] = (
@@ -138,8 +139,8 @@ def _promote_blank_heads(matches: List[Tuple[str, int, int]]) -> List[Tuple[str,
                 hx - _HEAD_CIRCLE_OFFSET[best[0]][0],
                 hy - _HEAD_CIRCLE_OFFSET[best[0]][1],
             )
-            promoted[best[1]] = None
-            used_bare.add(best[1])
+            promoted[best[3]] = None
+            used_bare.add(best[3])
 
     return _apply_rewrites(matches, promoted) if promoted else matches
 
