@@ -65,6 +65,27 @@ fn is_full_head_symbol(symbol: &str) -> bool {
 }
 
 #[pyfunction]
+fn face_decompositions<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for &(sym, (bare, dx, dy)) in signwriting::face_data::DECOMPOSITIONS {
+        out.set_item(
+            std::str::from_utf8(&sym).unwrap(),
+            (std::str::from_utf8(&bare).unwrap(), dx, dy),
+        )?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn head_circle_offsets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for &(sym, (dx, dy)) in signwriting::face_data::HEAD_CIRCLE_OFFSETS {
+        out.set_item(std::str::from_utf8(&sym).unwrap(), (dx, dy))?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
 fn get_symbol_size(symbol: &str) -> PyResult<(i32, i32)> {
     signwriting::get_symbol_size(symbol).ok_or_else(|| PyValueError::new_err(format!("invalid symbol: {symbol}")))
 }
@@ -158,6 +179,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(order_matters, m)?)?;
     m.add_function(wrap_pyfunction!(symbols_share_ink, m)?)?;
     m.add_function(wrap_pyfunction!(is_full_head_symbol, m)?)?;
+    m.add_function(wrap_pyfunction!(face_decompositions, m)?)?;
+    m.add_function(wrap_pyfunction!(head_circle_offsets, m)?)?;
     m.add_function(wrap_pyfunction!(get_symbol_size, m)?)?;
     m.add_function(wrap_pyfunction!(fsw_to_sign, m)?)?;
     m.add_function(wrap_pyfunction!(swu_to_fsw, m)?)?;

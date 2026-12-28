@@ -17,23 +17,13 @@ bounding box - and the box is recomputed to fit tightly.
 The implementation lives in the pure-Rust ``signwriting`` crate
 (``rust/signwriting``) and is exposed here through ``signwriting._rust``.
 """
-import json
-from pathlib import Path
 from typing import Dict, Tuple
 
 from signwriting import _rust
 from signwriting.types import SignSymbol
 
-# Static face composition metadata (built via build_face_decompositions.py;
-# mirrored in rust/signwriting/src/face_data.rs).
-_FACE_DATA = json.loads(Path(__file__).with_name("face_decompositions.json").read_text(encoding="utf-8"))
-_FACE_DECOMPOSITIONS: Dict[str, Tuple[str, int, int]] = {
-    sym: (bare, int(dx), int(dy)) for sym, (bare, dx, dy) in _FACE_DATA["decompositions"].items()
-}
-_HEAD_CIRCLE_OFFSET: Dict[str, Tuple[int, int]] = {sym: (0, 0) for sym in _FACE_DECOMPOSITIONS}
-_HEAD_CIRCLE_OFFSET.update({
-    sym: (int(dx), int(dy)) for sym, (dx, dy) in _FACE_DATA["head_circles"].items()
-})
+_FACE_DECOMPOSITIONS: Dict[str, Tuple[str, int, int]] = _rust.face_decompositions()
+_HEAD_CIRCLE_OFFSET: Dict[str, Tuple[int, int]] = _rust.head_circle_offsets()
 
 
 def _is_full_head_symbol(symbol: str) -> bool:

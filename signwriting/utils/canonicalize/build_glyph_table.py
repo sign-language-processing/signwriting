@@ -40,12 +40,13 @@ def _ink(char: str, font_name: str) -> np.ndarray:
     return np.asarray(image)[:, :, 3] > 0
 
 
-def _render_glyph(index: int):
+def _render_glyph(index: int, line_font):
     key = f"S{0x100 + index // 96:03x}{(index % 96) // 16:x}{index % 16:x}"
-    width, height = vis.get_symbol_size(key)
+    sym_id = key2id(key)
+    bbox = line_font.getbbox(symbol_line(sym_id))
+    width, height = bbox[2] - bbox[0], bbox[3] - bbox[1]
     if width <= 0 or height <= 0:
         return (width, height, 0, 0, 0, 0), None, None
-    sym_id = key2id(key)
     line = _ink(symbol_line(sym_id), "SuttonSignWritingLine")
     fill = _ink(symbol_fill(sym_id), "SuttonSignWritingFill")
     both = line | fill
@@ -54,11 +55,12 @@ def _render_glyph(index: int):
     ys, xs = np.nonzero(both)
     if ys.size == 0:
         raise RuntimeError(f"Glyph {key} has non-zero size ({width}x{height}) but no ink")
-    y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    crop = (slice(int(ys.min()), int(ys.max()) + 1), slice(int(xs.min()), int(xs.max()) + 1))
     return (
-        (width, height, x0 - ORIGIN, y0 - ORIGIN, x1 - x0, y1 - y0),
-        np.packbits(line[y0:y1, x0:x1], axis=1).tobytes(),
-        np.packbits(fill[y0:y1, x0:x1], axis=1).tobytes(),
+        (width, height, crop[1].start - ORIGIN, crop[0].start - ORIGIN,
+         crop[1].stop - crop[1].start, crop[0].stop - crop[0].start),
+        np.packbits(line[crop], axis=1).tobytes(),
+        np.packbits(fill[crop], axis=1).tobytes(),
     )
 
 
@@ -68,8 +70,9 @@ def build_glyph_table(out_path: Path = DEFAULT_OUT) -> None:
     meta = np.zeros((6, n), dtype=np.int16)
     lines = []
     fills = []
+    line_font = vis.get_font("SuttonSignWritingLine")
     for index in range(n):
-        row, line_bytes, fill_bytes = _render_glyph(index)
+        row, line_bytes, fill_bytes = _render_glyph(index, line_font)
         meta[:, index] = row
         if line_bytes is not None:
             lines.append(line_bytes)
