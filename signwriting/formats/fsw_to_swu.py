@@ -1,5 +1,7 @@
-import re
 from functools import lru_cache
+import re
+
+from signwriting._rust import fsw_to_swu as _fsw_to_swu
 
 
 @lru_cache(maxsize=4096)
@@ -44,4 +46,4 @@ def token2swu(token: re.Match) -> str:
 
 
 def fsw2swu(text: str) -> str:
-    return re.sub(r'S.{5}|\d{3}x\d{3}|[ABLMR]', token2swu, text)
+    return _fsw_to_swu(text)

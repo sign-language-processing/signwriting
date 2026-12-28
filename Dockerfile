@@ -2,7 +2,7 @@
 FROM python:3.15.2-slim-trixie AS builder
 
 RUN apt-get update && apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends build-essential git ca-certificates default-jdk-headless ant libmecab-dev && \
+    apt-get install -y --no-install-recommends build-essential cargo rustc git ca-certificates default-jdk-headless ant libmecab-dev && \
     rm -rf /var/lib/apt/lists/*
 
 # Build flite to get lex_lookup, used by epitran for English IPA
@@ -18,7 +18,7 @@ RUN python -m venv $VIRTUAL_ENV
 
 WORKDIR /app
 COPY . .
-RUN pip install --no-cache-dir ".[mouthing,server]"
+RUN PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 pip install --no-cache-dir ".[mouthing,server]"
 
 # ---- Runtime stage ----
 FROM python:3.15.2-slim-trixie

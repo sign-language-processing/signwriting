@@ -1,29 +1,10 @@
-import re
 from typing import List
 
-from signwriting.formats.swu import re_swu
+from signwriting._rust import swu_to_fsw as _swu_to_fsw
 
 
 def swu2fsw(swu_text: str) -> str:
-    if not swu_text:
-        return ''
-
-    # Initial replacements
-    fsw = swu_text.replace("𝠀", "A").replace("𝠁", "B").replace("𝠂", "L").replace("𝠃", "M").replace("𝠄", "R")
-
-    # SWU symbols to FSW keys
-    syms = re.findall(re_swu['symbol'], fsw)
-    if syms:
-        for sym in syms:
-            fsw = fsw.replace(sym, swu2key(sym))
-
-    # SWU coordinates to FSW coordinates
-    coords = re.findall(re_swu['coord'], fsw)
-    if coords:
-        for coord in coords:
-            fsw = fsw.replace(coord, 'x'.join(map(str, swu2coord(coord))))
-
-    return fsw
+    return _swu_to_fsw(swu_text)
 
 
 def swu2key(swu_sym: str) -> str:

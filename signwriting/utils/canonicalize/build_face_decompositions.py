@@ -1,4 +1,4 @@
-"""Build ``face_decompositions.json`` from ``SuttonSignWritingOneD.ttf`` and ``SuttonSignWritingLine.ttf``.
+"""Build ``rust/signwriting/src/face_data.rs`` from ``SuttonSignWritingOneD.ttf`` and ``SuttonSignWritingLine.ttf``.
 
 Combines:
 1. Composite glyph pairs from ``sign-language-processing/signwriting-fonts``
@@ -10,19 +10,18 @@ Combines:
    and simple-outline feature heads such as ``S359..S35d``, ``S35f..S361``,
    ``S33100``, ``S36a00..S36c00``).
 
-Output sections in ``face_decompositions.json``:
-- ``decompositions``: ``{full_head_sym: [bare_sym, dx, dy]}`` with ``(dx, dy)``
+Generated static tables in ``rust/signwriting/src/face_data.rs``:
+- ``DECOMPOSITIONS``: ``(full_head_sym, (bare_sym, dx, dy))`` with ``(dx, dy)``
   relative to the 36x36 face-circle anchor.
-- ``head_circles``: ``{sym: [hdx, hdy]}`` for every non-decomposable face-circle
-  glyph in ``S2ff..S36c`` plus any decomposable head whose circle offset is
-  non-zero (excluding bare ~36x36 glyphs such as ``S36b10``).
+- ``HEAD_CIRCLE_OFFSETS``: ``(sym, (hdx, hdy))`` for every face-circle glyph in
+  ``S2ff..S36c`` (excluding bare ~36x36 glyphs such as ``S36b10``).
+- ``BARE_TO_HEADS``: reverse map for blank-head (``S2ff00``) promotion.
 
 Usage:
     python -m signwriting.utils.canonicalize.build_face_decompositions \\
         --font-1d /path/to/SuttonSignWritingOneD.ttf
 """
 import argparse
-import json
 import re
 import tempfile
 from pathlib import Path
@@ -40,7 +39,7 @@ DEFAULT_FONT_1D_URL = (
     "https://raw.githubusercontent.com/sign-language-processing/signwriting-fonts/"
     "main/fonts/SuttonSignWritingOneD.ttf"
 )
-DEFAULT_OUTPUT = Path(__file__).with_name("face_decompositions.json")
+DEFAULT_OUTPUT = Path(__file__).resolve().parents[3] / "rust" / "signwriting" / "src" / "face_data.rs"
 
 _FACE_RE = re.compile(r"^S(2ff|3[0-6][0-9a-f])[0-5][0-9a-f]$")
 _FACE_MIN, _FACE_MAX = 0x2ff, 0x36c
@@ -281,23 +280,142 @@ def _extract_decompositions(  # pylint: disable=too-many-locals
     return decompositions
 
 
-def _format_json(data: dict) -> str:
-    """Format JSON with one compact line per symbol entry for clean diffs."""
+_RUST_LOOKUP_TAIL = """
+use std::sync::OnceLock;
+
+const FACE_BASE_MIN: u32 = 0x2ff;
+const FACE_BASE_MAX: u32 = 0x36c;
+const FACE_GLYPH_MIN: usize = ((FACE_BASE_MIN - 0x100) as usize) * 96; // 49,056
+const FACE_SLOTS: usize = ((FACE_BASE_MAX - FACE_BASE_MIN + 1) as usize) * 96; // 110 * 96 = 10,560
+
+#[inline]
+fn face_slot(key: &[u8; 6]) -> Option<usize> {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        _ => None,
+    };
+    if key[1] == b'3' {
+        if !(matches!(key[2], b'0'..=b'5') || (key[2] == b'6' && key[3] <= b'c')) {
+            return None;
+        }
+    } else if !(key[1] == b'2' && key[2] == b'f' && key[3] == b'f') {
+        return None;
+    }
+    let base = (hex(key[1])? << 8) | (hex(key[2])? << 4) | hex(key[3])?;
+    let fill = hex(key[4])?;
+    let rot = hex(key[5])?;
+    Some(((base - FACE_BASE_MIN) * 96 + fill * 16 + rot) as usize)
+}
+
+#[inline(always)]
+fn face_slot_from_glyph(glyph: usize) -> Option<usize> {
+    let slot = glyph.wrapping_sub(FACE_GLYPH_MIN);
+    (slot < FACE_SLOTS).then_some(slot)
+}
+
+struct FaceTables {
+    /// `u16::MAX` sentinel = absent; else index into `HEAD_CIRCLE_OFFSETS`.
+    head_idx: Vec<u16>,
+    /// `u16::MAX` sentinel = absent; else index into `DECOMPOSITIONS`.
+    decomp_idx: Vec<u16>,
+    /// `u16::MAX` sentinel = absent; else index into `BARE_TO_HEADS`.
+    bare_idx: Vec<u16>,
+}
+
+fn tables() -> &'static FaceTables {
+    static T: OnceLock<FaceTables> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut head_idx = vec![u16::MAX; FACE_SLOTS];
+        for (i, (k, _)) in HEAD_CIRCLE_OFFSETS.iter().enumerate() {
+            head_idx[face_slot(k).unwrap()] = i as u16;
+        }
+        let mut decomp_idx = vec![u16::MAX; FACE_SLOTS];
+        for (i, (k, _)) in DECOMPOSITIONS.iter().enumerate() {
+            decomp_idx[face_slot(k).unwrap()] = i as u16;
+        }
+        let mut bare_idx = vec![u16::MAX; FACE_SLOTS];
+        for (i, (k, _)) in BARE_TO_HEADS.iter().enumerate() {
+            bare_idx[face_slot(k).unwrap()] = i as u16;
+        }
+        FaceTables { head_idx, decomp_idx, bare_idx }
+    })
+}
+
+#[inline]
+pub fn decomposition(key: &[u8; 6]) -> Option<PlacedOffset> {
+    let slot = face_slot(key)?;
+    let idx = tables().decomp_idx[slot];
+    (idx != u16::MAX).then(|| DECOMPOSITIONS[usize::from(idx)].1)
+}
+
+#[inline]
+pub fn decomposition_by_glyph(glyph: usize) -> Option<PlacedOffset> {
+    let slot = face_slot_from_glyph(glyph)?;
+    let idx = tables().decomp_idx[slot];
+    (idx != u16::MAX).then(|| DECOMPOSITIONS[usize::from(idx)].1)
+}
+
+#[inline]
+pub fn head_circle_offset(key: &[u8; 6]) -> Option<(i32, i32)> {
+    let slot = face_slot(key)?;
+    let idx = tables().head_idx[slot];
+    (idx != u16::MAX).then(|| HEAD_CIRCLE_OFFSETS[usize::from(idx)].1)
+}
+
+#[inline]
+pub fn head_circle_offset_by_glyph(glyph: usize) -> Option<(i32, i32)> {
+    let slot = face_slot_from_glyph(glyph)?;
+    let idx = tables().head_idx[slot];
+    (idx != u16::MAX).then(|| HEAD_CIRCLE_OFFSETS[usize::from(idx)].1)
+}
+
+#[inline]
+pub fn bare_to_heads(key: &[u8; 6]) -> &'static [PlacedOffset] {
+    let Some(slot) = face_slot(key) else {
+        return &[];
+    };
+    let idx = tables().bare_idx[slot];
+    if idx == u16::MAX { &[] } else { BARE_TO_HEADS[usize::from(idx)].1 }
+}
+
+#[inline]
+pub fn bare_to_heads_by_glyph(glyph: usize) -> &'static [PlacedOffset] {
+    let Some(slot) = face_slot_from_glyph(glyph) else {
+        return &[];
+    };
+    let idx = tables().bare_idx[slot];
+    if idx == u16::MAX { &[] } else { BARE_TO_HEADS[usize::from(idx)].1 }
+}
+""".lstrip("\n")
+
+
+def _format_rust(decompositions: Dict[str, List], head_circles: Dict[str, Tuple[int, int]]) -> str:
+    """Format the static face composition tables as ``rust/signwriting/src/face_data.rs``."""
+    bare_to_heads: Dict[str, List[Tuple[str, int, int]]] = {}
+    for head_sym, (bare_sym, dx, dy) in sorted(decompositions.items()):
+        bare_to_heads.setdefault(bare_sym, []).append((head_sym, int(dx), int(dy)))
+
     lines = [
-        "{",
-        f'  "source": {json.dumps(data["source"])},',
-        '  "decompositions": {',
+        "//! Precomputed face composition tables generated by",
+        "//! `python -m signwriting.utils.canonicalize.build_face_decompositions`.",
+        "",
+        "pub type SymKey = [u8; 6];",
+        "pub type PlacedOffset = (SymKey, i32, i32);",
+        "",
+        "pub const DECOMPOSITIONS: &[(SymKey, PlacedOffset)] = &[",
     ]
-    for section, trailing in (("decompositions", ","), ("head_circles", "")):
-        if section != "decompositions":
-            lines.append(f'  "{section}": {{')
-        items = sorted(data[section].items())
-        for idx, (k, v) in enumerate(items):
-            comma = "," if idx + 1 < len(items) else ""
-            lines.append(f'    {json.dumps(k)}: {json.dumps(v)}{comma}')
-        lines.append(f"  }}{trailing}")
-    lines.append("}")
-    return "\n".join(lines) + "\n"
+    for sym, (bare, dx, dy) in sorted(decompositions.items()):
+        lines.append(f'    (*b"{sym}", (*b"{bare}", {int(dx)}, {int(dy)})),')
+    lines.extend(["];", "", "pub const HEAD_CIRCLE_OFFSETS: &[([u8; 6], (i32, i32))] = &["])
+    for sym, (dx, dy) in sorted(head_circles.items()):
+        lines.append(f'    (*b"{sym}", ({int(dx)}, {int(dy)})),')
+    lines.extend(["];", "", "pub const BARE_TO_HEADS: &[(SymKey, &[PlacedOffset])] = &["])
+    for bare, heads in sorted(bare_to_heads.items()):
+        items = ", ".join(f'(*b"{h}", {dx}, {dy})' for h, dx, dy in heads)
+        lines.append(f'    (*b"{bare}", &[{items}]),')
+    lines.extend(["];", "", _RUST_LOOKUP_TAIL])
+    return "\n".join(lines)
 
 
 def build_face_decompositions(font_1d_path: Path, output_path: Path = DEFAULT_OUTPUT) -> dict:
@@ -305,25 +423,15 @@ def build_face_decompositions(font_1d_path: Path, output_path: Path = DEFAULT_OU
     head_g = _render_line_gray("S2ff00")
     all_circles = _extract_all_head_circles(head_g)
     decompositions = _extract_decompositions(glyf, all_circles, head_g)
-    # Keep every non-decomposable head circle plus any decomposable head whose circle offset != (0, 0).
-    head_circles = {
-        sym: [off[0], off[1]]
-        for sym, off in all_circles.items()
-        if sym not in decompositions or off != (0, 0)
-    }
-    data = {
-        "source": "sign-language-processing/signwriting-fonts fonts/SuttonSignWritingOneD.ttf",
-        "decompositions": decompositions,
-        "head_circles": head_circles,
-    }
-    output_path.write_text(_format_json(data), encoding="utf-8")
-    return data
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(_format_rust(decompositions, all_circles), encoding="utf-8")
+    return {"decompositions": decompositions, "head_circles": all_circles}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font-1d", type=Path, help="Local path to SuttonSignWritingOneD.ttf")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON path")
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output Rust source path")
     args = parser.parse_args()
 
     if args.font_1d is not None:

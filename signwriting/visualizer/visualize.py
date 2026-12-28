@@ -6,6 +6,7 @@ from typing import Tuple, List, Union
 from PIL import Image, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
 
+from signwriting._rust import get_symbol_size as _rust_get_symbol_size
 from signwriting.formats.fsw_to_sign import fsw_to_sign
 from signwriting.formats.fsw_to_swu import key2id, symbol_line, symbol_fill
 from signwriting.formats.swu import is_swu
@@ -23,12 +24,8 @@ def get_font(font_name: str) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(font_path), 30)
 
 
-@lru_cache(maxsize=4096)
-def get_symbol_size(symbol: str):
-    font = get_font('SuttonSignWritingLine')
-    line_id = symbol_line(key2id(symbol))
-    left, top, right, bottom = font.getbbox(line_id)
-    return right - left, bottom - top
+def get_symbol_size(symbol: str) -> Tuple[int, int]:
+    return _rust_get_symbol_size(symbol)
 
 
 def signwriting_box(sign: Sign) -> Tuple[int, int]:
@@ -48,7 +45,6 @@ def _clear_caches_after_fork():
     # causing garbage data (e.g., wrong image dimensions). Clear caches in child
     # processes so fonts are reloaded fresh.
     get_font.cache_clear()
-    get_symbol_size.cache_clear()
 
 
 os.register_at_fork(after_in_child=_clear_caches_after_fork)

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
 [project]
 name = "signwriting"
 description = "Python utilities for SignWriting."
@@ -30,12 +34,25 @@ server = [
     "gunicorn>=27.0.1"
 ]
 
+[tool.maturin]
+python-source = "."
+manifest-path = "rust/signwriting-py/Cargo.toml"
+module-name = "signwriting._rust"
+include = [
+    "LICENSE",
+    "signwriting/**/*.ttf",
+    "signwriting/**/*.txt",
+    "signwriting/**/*.json",
+    { path = "rust/signwriting/data/glyphs.bin", format = "sdist" },
+]
+
 [tool.yapf]
 based_on_style = "google"
 column_limit = 120
 
 [tool.pylint]
 max-line-length = 120
+extension-pkg-allow-list = ["signwriting._rust"]
 disable = [
     "C0103", # Invalid variable name (doesn't conform to UPPER_CASE naming style)
     "C0114", # Missing module docstring
@@ -47,14 +64,6 @@ disable = [
     "W0511", # TODO
 ]
 good-names = ["i", "f", "x", "y"]
-
-# Discover every signwriting subpackage automatically so new ones (e.g.
-# utils/canonicalize) ship without being listed here by hand.
-[tool.setuptools.packages.find]
-include = ["signwriting*"]
-
-[tool.setuptools.package-data]
-signwriting = ["**/*.ttf", "**/*.txt", "**/*.json"]
 
 [tool.pytest.ini_options]
 addopts = "-v"

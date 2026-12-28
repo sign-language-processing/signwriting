@@ -1,8 +1,8 @@
-import re
 from itertools import chain
-from typing import List
+from typing import Iterator, List
 
-from signwriting.formats.fsw_to_sign import fsw_to_sign
+from signwriting._rust import text_to_tokens as _rust_text_to_tokens
+from signwriting._rust import tokens_to_text as _rust_tokens_to_text
 from signwriting.tokenizer.base_tokenizer import BaseTokenizer
 from signwriting.types import SignSymbol
 
@@ -50,25 +50,8 @@ class SignWritingTokenizer(BaseTokenizer):
             yield "p" + str(symbol["position"][0])
             yield "p" + str(symbol["position"][1])
 
-    def text_to_tokens(self, text: str, box_position=False) -> List[str]:
-        text = re.sub(r'([MLBR])', r' \1', text).strip()  # add spaces
-        text = re.sub(r'\bA\w*\b', '', text)  # remove sign prefix
-        text = re.sub(r' +', r' ', text)  # remove consecutive spaces
-        text = text.strip()
-        signs = [fsw_to_sign(f) for f in text.split(" ")]
-        for sign in signs:
-            yield from SignWritingTokenizer.tokenize_symbol(sign["box"], box_position=box_position)
-            for symbol in sign["symbols"]:
-                yield from SignWritingTokenizer.tokenize_symbol(symbol)
+    def text_to_tokens(self, text: str, box_position=False) -> Iterator[str]:
+        return iter(_rust_text_to_tokens(text, box_position))
 
     def tokens_to_text(self, tokens: List[str]) -> str:
-        tokenized = " ".join(tokens)
-        tokenized = re.sub(r' p(\d*) p(\d*)', r'\1x\2', tokenized)
-        tokenized = re.sub(r' c(\d)\d? r(.)', r'\1\2', tokenized)
-        tokenized = re.sub(r' c(\d)\d?', r'\1 0', tokenized)
-        tokenized = re.sub(r' r(.)', r'0\1', tokenized)
-
-        tokenized = tokenized.replace(' ', '')
-        tokenized = re.sub(r'(\d)([MBLR])', r'\1 \2', tokenized)
-
-        return tokenized
+        return _rust_tokens_to_text(" ".join(tokens))

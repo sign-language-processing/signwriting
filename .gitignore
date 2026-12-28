@@ -1,4 +1,7 @@
 .idea/
 build/
+target/
 signwriting.egg-info/
+signwriting/_rust*.so
+signwriting/_rust*.pyd
 __pycache__/
