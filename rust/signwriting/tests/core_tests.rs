@@ -113,3 +113,58 @@ fn canonicalize_faces_zorder_and_errors() {
     assert_eq!(box_letter, b'M');
     assert_eq!(raw_syms, vec![(*b"S10000", 0, 500), (*b"S10000", 490, 500)]);
 }
+
+#[test]
+fn staggered_hands_use_center_distance_and_base_symbol() {
+    // All three glyphs are 30 units tall. A variant of the same base can
+    // trail by 27 units, while a different base can trail by 19.5 units.
+    for (left, gap, left_first) in [
+        ("S10028", 27, true),
+        ("S10028", 28, false),
+        ("S11520", 19, true),
+        ("S11520", 20, false),
+    ] {
+        let fsw = format!("M560x560S10020520x480{left}460x{}", 480 + gap);
+        let (_, symbols) = canonical_order_raw(&fsw).unwrap();
+        assert_eq!(symbols[0].1 == 460, left_first, "{fsw}");
+    }
+}
+
+#[test]
+fn scan_ties_favor_the_left_center() {
+    // The left hand is 10 units farther left and 20 units lower.
+    // Both centers have the same scan score, regardless of input order.
+    let left = "S10020480x510";
+    let right = "S10020490x490";
+    for pair in [format!("{left}{right}"), format!("{right}{left}")] {
+        let (_, symbols) = canonical_order_raw(&format!("M540x540{pair}")).unwrap();
+        assert_eq!(symbols[0].1, 480);
+    }
+}
+
+#[test]
+fn scan_reconsiders_availability_after_each_symbol() {
+    // The right hand is clearly above the left, so the left must wait.
+    // The middle hand is eligible and has a lower scan score than the right.
+    let fsw = "M600x550S10020460x480S10028510x465S10020560x450";
+    let (_, symbols) = canonical_order_raw(fsw).unwrap();
+    assert_eq!(symbols.iter().map(|s| s.1).collect::<Vec<_>>(), [510, 560, 460]);
+}
+
+#[test]
+fn spatial_priority_respects_visible_overlaps_on_both_sort_paths() {
+    // The first two hands must retain their drawing order. The last two
+    // are free to follow the scan, starting with the slightly lower left hand.
+    for count in [4, 16, 17, 64, 65] {
+        let padding = "S20500600x600".repeat(count - 4);
+        let fsw = format!("M650x650S10010500x486S15d59485x484S10020400x380S10028350x381{padding}");
+        let (_, symbols) = canonical_order_raw(&fsw).unwrap();
+        assert_eq!(symbols.len(), count);
+        assert_eq!(
+            &symbols[..4],
+            &[(*b"S10028", 350, 381), (*b"S10020", 400, 380), (*b"S10010", 500, 486), (*b"S15d59", 485, 484)]
+        );
+        let once = canonicalize(&fsw).unwrap();
+        assert_eq!(canonicalize(&once).unwrap(), once);
+    }
+}

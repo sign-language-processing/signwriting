@@ -54,10 +54,7 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
      `python -m signwriting.utils.canonicalize.build_face_decompositions`.
 
 2. **Order by category.** Each symbol belongs to one ISWA category, sorted in
-   the order below. Within a category, symbols are written top-to-bottom, then
-   left-to-right, then by symbol key - the last of those orders symbols stacked
-   on a single anchor point (e.g. non-decomposable heads sharing a position),
-   which position alone can't separate.
+   the order below.
 
    | Rank | Category | Base range  |
    | ---- | -------- | ----------- |
@@ -75,6 +72,25 @@ canonicalize("M524x520S15a11501x497S20600487x479 M507x507S1f720487x492")
    left-to-right), with each head's circle written before its own bare markers
    (even arrows placed above the head) so multi-head signs finish one head
    completely before moving to the next.
+
+   For each non-face category, choose one symbol at a time. Comparing the
+   centers lets a short handshape stay beside a taller neighbor even when
+   their top edges differ.
+
+   - A symbol waits if another remaining symbol is higher by more than 65%
+     of their average height. For variants of the same base symbol (different
+     fills or rotations), allow up to 90% to accommodate staggered pairs.
+   - Among the symbols that can go next, choose the smallest `y + 2x` using
+     the center of each bounding box. Smaller x favors the left. Break ties
+     by center x, left edge, top edge, then symbol key.
+   - Remove the chosen symbol from consideration and repeat. This gives a
+     preferred order. Visible overlaps still take priority in step 3.
+
+   For example, two 30-unit-tall variants of the same handshape can differ
+   by up to 27 units in center height before the upper one must come first.
+   The same rules apply to fingerspelling and other arrangements. This can
+   change the serialized sequence for existing signs, so use the same
+   canonicalizer version when preparing training data and running inference.
 
 3. **Keep an overlap only when its draw order is visible.** When two glyphs
    share an inked pixel, one is drawn on top of the other - but that only

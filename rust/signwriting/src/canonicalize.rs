@@ -82,26 +82,17 @@ impl Symbol {
         (self.flags & 0x80) != 0
     }
 
-    #[inline(always)]
-    fn sort_key_simple(self) -> u64 {
-        let y = (i32::from(self.y) + 2048) as u64;
-        let x = (i32::from(self.x) + 2048) as u64;
-        (u64::from(self.cat()) << 48) | (y << 32) | (x << 16) | u64::from(self.glyph)
+    fn center_y2(self) -> i32 {
+        2 * i32::from(self.y) + i32::from(self.h)
     }
 
-    #[inline(always)]
-    fn sort_key_grouped(self) -> u128 {
-        let gy = (i32::from(self.grp_y) + 2048) as u128;
-        let gx = (i32::from(self.grp_x) + 2048) as u128;
-        let y = (i32::from(self.y) + 2048) as u128;
-        let x = (i32::from(self.x) + 2048) as u128;
-        (u128::from(self.cat()) << 80)
-            | (gy << 64)
-            | (gx << 48)
-            | (u128::from(self.sub) << 44)
-            | (y << 30)
-            | (x << 16)
-            | u128::from(self.glyph)
+    fn scan_key(self) -> (i32, i32, i16, i16, u16) {
+        let x2 = 2 * i32::from(self.x) + i32::from(self.w);
+        (self.center_y2() + 2 * x2, x2, self.x, self.y, self.glyph)
+    }
+
+    fn face_key(self) -> (i16, i16, u8, i16, i16, u16) {
+        (self.grp_y, self.grp_x, self.sub, self.y, self.x, self.glyph)
     }
 }
 
@@ -743,8 +734,8 @@ fn normalize_colocated_faces_slow(
     has_prov
 }
 
-/// Assign `(grp_y, grp_x, sub)` in-place on face symbols. Returns `true` if face grouping is active.
-fn assign_face_groups(symbols: &mut [Symbol]) -> bool {
+/// Assign `(grp_y, grp_x, sub)` in-place on face symbols.
+fn assign_face_groups(symbols: &mut [Symbol]) {
     let mut face_count = 0usize;
     let mut head_count = 0usize;
     let mut first_head_idx = 0usize;
@@ -760,7 +751,7 @@ fn assign_face_groups(symbols: &mut [Symbol]) -> bool {
         }
     }
     if face_count < 2 || head_count == 0 {
-        return false;
+        return;
     }
 
     // Fast path for the ~90% common face case: exactly 1 head anchor + bare markers.
@@ -784,14 +775,14 @@ fn assign_face_groups(symbols: &mut [Symbol]) -> bool {
                 };
             }
         }
-        return true;
+        return;
     }
 
     assign_face_groups_multi(symbols)
 }
 
 #[inline(never)]
-fn assign_face_groups_multi(symbols: &mut [Symbol]) -> bool {
+fn assign_face_groups_multi(symbols: &mut [Symbol]) {
     let mut raw_buf = [(0usize, 0i32, 0i32, 0i32, 0i32); 16];
     let mut raw_len = 0usize;
     let mut raw_overflow: Vec<(usize, i32, i32, i32, i32)> = Vec::new();
@@ -879,7 +870,6 @@ fn assign_face_groups_multi(symbols: &mut [Symbol]) -> bool {
             }
         }
     }
-    true
 }
 
 #[inline]
@@ -901,133 +891,113 @@ fn raw_pair_order_matters(g: &Glyphs, si: &Symbol, pi: &ProvEntry, sj: &Symbol, 
     false
 }
 
-/// Fast inline insertion sort for tiny slices (`n <= 16`, >98% of signs), precomputing the packed key once.
+/// A spatial preference, never a hard drawing constraint. Comparing doubled
+/// centers against the sum of heights keeps half-unit positions exact.
 #[inline]
-fn sort_slice_no_edges(symbols: &mut [Symbol], grouped: bool) {
-    let n = symbols.len();
-    if n <= 16 {
-        if grouped {
-            let mut keys = [0u128; 16];
-            for i in 0..n {
-                keys[i] = symbols[i].sort_key_grouped();
-            }
-            for i in 1..n {
-                let k = keys[i];
-                if k < keys[i - 1] {
-                    let s = symbols[i];
-                    let mut j = i;
-                    while j > 0 && k < keys[j - 1] {
-                        keys[j] = keys[j - 1];
-                        symbols[j] = symbols[j - 1];
-                        j -= 1;
-                    }
-                    keys[j] = k;
-                    symbols[j] = s;
-                }
-            }
-        } else {
-            let mut keys = [0u64; 16];
-            for i in 0..n {
-                keys[i] = symbols[i].sort_key_simple();
-            }
-            for i in 1..n {
-                let k = keys[i];
-                if k < keys[i - 1] {
-                    let s = symbols[i];
-                    let mut j = i;
-                    while j > 0 && k < keys[j - 1] {
-                        keys[j] = keys[j - 1];
-                        symbols[j] = symbols[j - 1];
-                        j -= 1;
-                    }
-                    keys[j] = k;
-                    symbols[j] = s;
-                }
-            }
+fn clearly_above(upper: Symbol, lower: Symbol) -> bool {
+    // Allow more stagger for variants of one base (different fills or rotations).
+    let percent = if upper.base == lower.base { 90 } else { 65 };
+    let dy = lower.center_y2() - upper.center_y2();
+    100 * dy > percent * (i32::from(upper.h) + i32::from(lower.h))
+}
+
+/// Choose from the currently available symbols, favoring the left. A pairwise
+/// comparator mixing vertical separation and scan scores would not be transitive.
+fn order_category(symbols: &[Symbol], indices: &mut [usize]) {
+    if let [i, j] = indices {
+        let (a, b) = (symbols[*i], symbols[*j]);
+        if clearly_above(b, a) || (!clearly_above(a, b) && b.scan_key() < a.scan_key()) {
+            indices.swap(0, 1);
         }
         return;
     }
-    if grouped {
-        symbols.sort_unstable_by_key(|s| s.sort_key_grouped());
-    } else {
-        symbols.sort_unstable_by_key(|s| s.sort_key_simple());
+
+    // When the scan already visits centers top to bottom, no symbol
+    // can be blocked by a later one. This includes long vertical runs.
+    indices.sort_unstable_by_key(|&i| (symbols[i].scan_key(), i));
+    if indices.windows(2).all(|p| symbols[p[0]].center_y2() <= symbols[p[1]].center_y2()) {
+        return;
+    }
+
+    // Count higher predecessors. Recheck only the outgoing edges of the
+    // chosen symbol rather than storing a quadratic adjacency matrix.
+    let mut counts = SmallBuf::new();
+    for &i in indices.iter() {
+        counts.push(indices.iter().filter(|&&j| clearly_above(symbols[j], symbols[i])).count());
+    }
+    let counts = counts.as_mut_slice();
+    for start in 0..indices.len() {
+        // Keep the unchosen suffix in scan order.
+        let best = (start..indices.len())
+            .find(|&p| counts[p] == 0)
+            .expect("vertical edges strictly increase center y");
+        indices[start..=best].rotate_right(1);
+        counts[start..=best].rotate_right(1);
+        for p in start + 1..indices.len() {
+            if clearly_above(symbols[indices[start]], symbols[indices[p]]) {
+                counts[p] -= 1;
+            }
+        }
     }
 }
 
+/// Keep indices into the original input until all visible overlaps have
+/// been checked. Reordering the symbols earlier would lose drawing order.
+fn preferred_order(symbols: &[Symbol]) -> SmallBuf<usize> {
+    let mut order = SmallBuf::new();
+    for i in 0..symbols.len() {
+        order.push(i);
+    }
+    let indices = order.as_mut_slice();
+    indices.sort_unstable_by_key(|&i| (symbols[i].cat(), i));
+    for group in indices.chunk_by_mut(|&i, &j| symbols[i].cat() == symbols[j].cat()) {
+        if group.len() < 2 {
+            continue;
+        }
+        if symbols[group[0]].cat() == 0 {
+            group.sort_unstable_by_key(|&i| (symbols[i].face_key(), i));
+        } else {
+            order_category(symbols, group);
+        }
+    }
+    order
+}
+
+fn apply_order(symbols: &mut [Symbol], order: &[usize]) {
+    if order.iter().copied().eq(0..symbols.len()) {
+        return;
+    }
+    let mut sorted = SmallBuf::new();
+    for &i in order {
+        sorted.push(symbols[i]);
+    }
+    symbols.copy_from_slice(sorted.as_slice());
+}
+
 #[inline(never)]
-fn toposort_u64(symbols: &mut [Symbol], adj: &[u64; 64], indegree: &mut [u8; 64], grouped: bool) {
-    let n = symbols.len();
+fn toposort_u64(symbols: &mut [Symbol], adj: &[u64; 64], indegree: &mut [u8; 64], preferred: &[usize]) {
     let mut ready = 0u64;
-    for (i, &deg) in indegree.iter().enumerate().take(n) {
+    for (i, &deg) in indegree.iter().enumerate().take(symbols.len()) {
         if deg == 0 {
             ready |= 1u64 << i;
         }
     }
     let mut order = [Symbol::ZERO; 64];
-    if grouped {
-        let mut keys = [0u128; 64];
-        for i in 0..n {
-            keys[i] = symbols[i].sort_key_grouped();
-        }
-        for slot in &mut order[..n] {
-            let mut rem = ready;
-            let mut chosen = rem.trailing_zeros() as usize;
-            let mut chosen_key = keys[chosen];
-            rem &= rem - 1;
-            while rem != 0 {
-                let idx = rem.trailing_zeros() as usize;
-                let k = keys[idx];
-                if k < chosen_key {
-                    chosen = idx;
-                    chosen_key = k;
-                }
-                rem &= rem - 1;
+    for slot in &mut order[..symbols.len()] {
+        let chosen = *preferred.iter().find(|&&i| ready & (1u64 << i) != 0).unwrap();
+        ready &= !(1u64 << chosen);
+        *slot = symbols[chosen];
+        let mut succ = adj[chosen];
+        while succ != 0 {
+            let j = succ.trailing_zeros() as usize;
+            indegree[j] -= 1;
+            if indegree[j] == 0 {
+                ready |= 1u64 << j;
             }
-            ready &= !(1u64 << chosen);
-            *slot = symbols[chosen];
-            let mut succ = adj[chosen];
-            while succ != 0 {
-                let j = succ.trailing_zeros() as usize;
-                indegree[j] -= 1;
-                if indegree[j] == 0 {
-                    ready |= 1u64 << j;
-                }
-                succ &= succ - 1;
-            }
-        }
-    } else {
-        let mut keys = [0u64; 64];
-        for i in 0..n {
-            keys[i] = symbols[i].sort_key_simple();
-        }
-        for slot in &mut order[..n] {
-            let mut rem = ready;
-            let mut chosen = rem.trailing_zeros() as usize;
-            let mut chosen_key = keys[chosen];
-            rem &= rem - 1;
-            while rem != 0 {
-                let idx = rem.trailing_zeros() as usize;
-                let k = keys[idx];
-                if k < chosen_key {
-                    chosen = idx;
-                    chosen_key = k;
-                }
-                rem &= rem - 1;
-            }
-            ready &= !(1u64 << chosen);
-            *slot = symbols[chosen];
-            let mut succ = adj[chosen];
-            while succ != 0 {
-                let j = succ.trailing_zeros() as usize;
-                indegree[j] -= 1;
-                if indegree[j] == 0 {
-                    ready |= 1u64 << j;
-                }
-                succ &= succ - 1;
-            }
+            succ &= succ - 1;
         }
     }
-    symbols.copy_from_slice(&order[..n]);
+    symbols.copy_from_slice(&order[..symbols.len()]);
 }
 
 fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[ProvEntry]>) {
@@ -1036,11 +1006,13 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
         return;
     }
 
-    let grouped = assign_face_groups(symbols);
+    assign_face_groups(symbols);
+    let order = preferred_order(symbols);
+    let preferred = order.as_slice();
 
     let any_white = symbols.iter().any(|s| s.has_white());
     if !any_white {
-        sort_slice_no_edges(symbols, grouped);
+        apply_order(symbols, preferred);
         return;
     }
 
@@ -1076,7 +1048,7 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
             }
         }
         let Some((fi, fj)) = first_edge else {
-            sort_slice_no_edges(symbols, grouped);
+            apply_order(symbols, preferred);
             return;
         };
 
@@ -1102,7 +1074,7 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
                 }
             }
         }
-        toposort_u64(symbols, &adj, &mut indegree, grouped);
+        toposort_u64(symbols, &adj, &mut indegree, preferred);
         return;
     }
 
@@ -1129,15 +1101,14 @@ fn sort_canonical_in_place(g: &Glyphs, symbols: &mut [Symbol], prov: Option<&[Pr
         }
     }
     let Some(successors) = successors else {
-        sort_slice_no_edges(symbols, grouped);
+        apply_order(symbols, preferred);
         return;
     };
     let mut placed = vec![false; n];
     let mut ordered = Vec::with_capacity(n);
     for _ in 0..n {
-        let chosen = (0..n)
-            .filter(|&i| !placed[i] && indegree[i] == 0)
-            .min_by_key(|&i| (symbols[i].sort_key_grouped(), i))
+        let chosen = *preferred.iter()
+            .find(|&&i| !placed[i] && indegree[i] == 0)
             .unwrap();
         placed[chosen] = true;
         ordered.push(symbols[chosen]);

@@ -6,6 +6,7 @@ from itertools import permutations
 import numpy as np
 from PIL import Image, ImageFilter
 
+from signwriting.fingerspelling.fingerspelling import spell_text
 from signwriting.formats.fsw_to_sign import fsw_to_sign
 from signwriting.utils.canonicalize import canonicalize
 from signwriting.utils.canonicalize.canonicalize import (
@@ -97,8 +98,7 @@ class CanonicalizeOverlapCase(unittest.TestCase):
 
 class CanonicalizeCategoryOrderCase(unittest.TestCase):
     """Non-overlapping symbols sort by category (faces, other, hands, contact,
-    movement), then top-to-bottom, left-to-right, then by symbol key (with
-    face symbols grouped per head)."""
+    movement), then by spatial priority, with face symbols grouped per head."""
 
     def test_category_order(self):
         # One symbol per category, placed far apart so none overlap. Input is
@@ -122,11 +122,27 @@ class CanonicalizeCategoryOrderCase(unittest.TestCase):
         syms = [s["symbol"] for s in fsw_to_sign(out)["symbols"]]
         self.assertEqual(["S30a00", "S35010", "S36a10"], syms)
 
-    def test_top_to_bottom_then_left_to_right_within_category(self):
-        # Three non-overlapping hands; canonical order is by y, then x.
+    def test_separate_rows_and_level_neighbors(self):
+        # A high hand precedes the two level hands, which read left to right.
         fsw = "M540x540S10000510x510S10000260x510S10000510x260"
         positions = [s["position"] for s in fsw_to_sign(canonicalize(fsw))["symbols"]]
         self.assertEqual(sorted(positions, key=lambda p: (p[1], p[0])), positions)
+
+    def test_fingerspelling_keeps_letter_order_in_both_directions(self):
+        for vertical in (False, True):
+            fsw = spell_text("blue", language="ase", vertical=vertical, seed=42)
+            keys = re.findall(r"S[0-9a-f]{5}", fsw)
+            self.assertEqual(4, len(keys))
+            self.assertEqual(keys, re.findall(r"S[0-9a-f]{5}", canonicalize(fsw)))
+
+    def test_small_vertical_shift_does_not_swap_staggered_hands(self):
+        for y in (479, 480, 481):
+            tokens = ["S10020450x480", f"S10028500x{y}", "S11520550x477"]
+            outputs = {canonicalize("M580x530" + "".join(order)) for order in permutations(tokens)}
+            self.assertEqual(1, len(outputs))
+            result = outputs.pop()
+            self.assertEqual(["S10020", "S10028", "S11520"], re.findall(r"S[0-9a-f]{5}", result))
+            self.assertEqual(result, canonicalize(result))
 
 
 class CanonicalizeFaceMarkersCase(unittest.TestCase):

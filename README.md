@@ -128,9 +128,9 @@ result_sign = join_signs_vertical(char_a, char_b)
 ```
 
 2. `canonicalize` normalizes co-located face markers to one full-head symbol
-   plus bare overlays, rewrites symbols in a canonical order (by category,
-   grouping bare facial markers per head, then top-to-bottom, left-to-right),
-   centers the sign, and tightens its box. See
+   plus bare overlays, groups facial markers by head, and orders other
+   symbols by category and spatial position. It then centers the sign and
+   tightens its box. See
    [`utils/canonicalize`](signwriting/utils/canonicalize/README.md).
 
 ```python

@@ -4,8 +4,9 @@ Before sorting, co-located facial markers sharing the same face circle are
 unified into one full-head symbol plus bare feature overlays (and a standalone
 blank ``S2ff00`` with a bare feature at its canonical placement is promoted to
 that full-head symbol). Symbols are then sorted by ISWA category (faces, other,
-hands, contact, movement), then top-to-bottom, left-to-right, and finally by
-symbol key within a category. Within faces, symbols are grouped per head (by
+hands, contact, movement). Within a non-face category, clearly higher symbols
+come first. Among the remaining candidates, the scan favors the left using
+the symbol centers. Within faces, symbols are grouped per head (by
 face-circle anchor) so each head's circle and all of its bare feature markers
 finish before the next head begins.
 
